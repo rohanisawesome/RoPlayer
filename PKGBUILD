@@ -1,5 +1,5 @@
 pkgname=roplayer
-pkgver=1.2.7
+pkgver=1.2.8
 pkgrel=1
 pkgdesc="RoPlayer - a desktop music player for Linux built with PyQt6"
 arch=('any')

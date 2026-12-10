@@ -1,10 +1,11 @@
 """Scanning the music folder (LibraryScanner) and the library cache."""
 import base64
 import binascii
+import hashlib
 import json
 import os
-from PyQt6.QtCore import QThread, pyqtSignal
-from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QThread, Qt, pyqtSignal
+from PyQt6.QtGui import QIcon, QImage, QImageReader
 from PyQt6.QtWidgets import QFileDialog
 from typing import Optional
 from roplayer_app.common import (
@@ -14,6 +15,36 @@ from roplayer_app.common import (
     SUPPORTED_EXTENSIONS,
     write_json_atomic,
 )
+
+
+# Covers are never shown bigger than 340px (680px on a high-DPI screen),
+# so anything larger is shrunk to this before it's cached on disk.
+CACHED_COVER_MAX_PX = 800
+
+
+def shrink_cover_bytes(data: bytes, max_px: int = CACHED_COVER_MAX_PX) -> bytes:
+    """Returns the cover scaled down to max_px (JPEG, or PNG if it has
+    transparency), or the original bytes if it's already small enough or
+    can't be read."""
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+    size = QImageReader(buffer).size()  # reads just the header, no decoding
+    if size.isValid() and max(size.width(), size.height()) <= max_px:
+        return data
+    image = QImage.fromData(data)
+    if image.isNull() or max(image.width(), image.height()) <= max_px:
+        return data
+    image = image.scaled(max_px, max_px, Qt.AspectRatioMode.KeepAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
+    out = QByteArray()
+    out_buffer = QBuffer(out)
+    out_buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    if image.hasAlphaChannel():
+        image.save(out_buffer, "PNG")
+    else:
+        image.save(out_buffer, "JPEG", 90)
+    return bytes(out) if out.size() else data
 
 
 class LibraryChangeChecker(QThread):
@@ -171,14 +202,25 @@ class LibraryMixin:
 
         try:
             albums = {}
+            covers_dir = self._library_covers_dir()
             for key, record in cached.get("albums", {}).items():
-                cover_b64 = record.get("cover_bytes")
+                cover_bytes = None
+                if record.get("cover"):
+                    # Current format: the cover is its own file.
+                    try:
+                        with open(os.path.join(covers_dir, record["cover"]), "rb") as f:
+                            cover_bytes = f.read()
+                    except OSError:
+                        cover_bytes = None  # missing - the album just shows no art
+                elif record.get("cover_bytes"):
+                    # Old format (up to 1.2.7): base64 inside this JSON file.
+                    cover_bytes = base64.b64decode(record["cover_bytes"])
                 albums[key] = {
                     "title": record["title"],
                     "artist": record["artist"],
                     "year": record["year"],
                     "paths": record["paths"],
-                    "cover_bytes": base64.b64decode(cover_b64) if cover_b64 else None,
+                    "cover_bytes": cover_bytes,
                     "track_titles": record.get("track_titles", {}),
                     "added_ts": record.get("added_ts", 0),
                 }
@@ -188,21 +230,51 @@ class LibraryMixin:
             # than crash on launch.
             return None
 
+    def _library_covers_dir(self) -> str:
+        path = os.path.join(app_data_dir(), "library_covers")
+        os.makedirs(path, exist_ok=True)
+        return path
+
     def _save_library_cache(self, folder: str, albums: dict):
+        # The JSON holds only the album/track list; each cover is saved once
+        # as its own file (named by its content, so unchanged covers are
+        # never rewritten) and shrunk to CACHED_COVER_MAX_PX. That keeps
+        # this file tiny instead of tens of MB rewritten on every launch.
         try:
+            covers_dir = self._library_covers_dir()
+            used_covers = set()
             serializable_albums = {}
             for key, record in albums.items():
                 cover_bytes = record.get("cover_bytes")
+                cover_name = None
+                if cover_bytes:
+                    small = shrink_cover_bytes(cover_bytes)
+                    cover_name = hashlib.sha1(small).hexdigest()
+                    cover_path = os.path.join(covers_dir, cover_name)
+                    if not os.path.exists(cover_path):
+                        tmp = cover_path + ".tmp"
+                        with open(tmp, "wb") as f:
+                            f.write(small)
+                        os.replace(tmp, cover_path)
+                    used_covers.add(cover_name)
                 serializable_albums[key] = {
                     "title": record["title"],
                     "artist": record["artist"],
                     "year": record["year"],
                     "paths": record["paths"],
-                    "cover_bytes": base64.b64encode(cover_bytes).decode("ascii") if cover_bytes else None,
+                    "cover": cover_name,
                     "track_titles": record.get("track_titles", {}),
                     "added_ts": record.get("added_ts", 0),
                 }
             write_json_atomic(self._library_cache_path(), {"folder": folder, "albums": serializable_albums})
+            # Only now that the new list is safely saved: delete covers no
+            # album uses anymore (removed albums, changed art).
+            for name in os.listdir(covers_dir):
+                if name not in used_covers:
+                    try:
+                        os.remove(os.path.join(covers_dir, name))
+                    except OSError:
+                        pass
         except OSError:
             # Non-fatal - worst case we just re-scan next launch instead of
             # loading from cache.
