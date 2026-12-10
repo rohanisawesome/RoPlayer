@@ -136,6 +136,12 @@ class LibraryMixin:
             self.music_folder = last_folder
             self.folder_label.setText(os.path.basename(last_folder))
 
+            # Read before loading: loading re-saves the cache, which would
+            # make every song look older than it and hide edited ones.
+            try:
+                cache_mtime = os.path.getmtime(self._library_cache_path())
+            except OSError:
+                cache_mtime = 0.0
             cached_albums = self._load_library_cache(last_folder)
             if cached_albums is not None:
                 # Instant load from the last scan's cache - no "Scanning
@@ -143,7 +149,7 @@ class LibraryMixin:
                 # background whether songs were added/removed since, and
                 # quietly rescan if so.
                 self.on_scan_complete(cached_albums)
-                self._check_library_for_changes(last_folder)
+                self._check_library_for_changes(last_folder, cache_mtime)
             else:
                 self.start_scan(last_folder)
 
@@ -202,14 +208,10 @@ class LibraryMixin:
             # loading from cache.
             pass
 
-    def _check_library_for_changes(self, folder: str):
+    def _check_library_for_changes(self, folder: str, cache_mtime: float):
         # Only real albums (playlists/mixes live in album_tracks too).
         known = {p for key, paths in self.album_tracks.items()
                  if not self._is_synthetic_playback_key(key) for p in paths}
-        try:
-            cache_mtime = os.path.getmtime(self._library_cache_path())
-        except OSError:
-            cache_mtime = 0.0
         self._change_checker = LibraryChangeChecker(folder, known, cache_mtime)
         self._change_checker.result.connect(
             lambda changed, added, removed, f=folder: self._on_library_change_check(f, changed, added, removed))
@@ -222,15 +224,32 @@ class LibraryMixin:
             return  # a scan is already happening
         print(f"[Library] Changed on disk (+{added} / -{removed}) - rescanning in the background")  # Debug
         self._background_scan_counts = (added, removed)
-        self.scanner = LibraryScanner(folder)
-        self.scanner.scan_complete.connect(self._on_background_scan_complete)
-        self.scanner.scan_failed.connect(lambda msg: print(f"[Library] Background rescan failed: {msg}"))  # Debug
-        self.scanner.start()
+        # Its own slot, not self.scanner: a background scan must never stop
+        # you from rescanning or picking another folder yourself.
+        generation = self._scan_generation
+        self._bg_scanner = LibraryScanner(folder)
+        self._bg_scanner.scan_complete.connect(
+            lambda albums, f=folder, g=generation: self._on_background_scan_complete(albums, f, g))
+        self._bg_scanner.scan_failed.connect(lambda msg: print(f"[Library] Background rescan failed: {msg}"))  # Debug
+        self._bg_scanner.start()
 
-    def _on_background_scan_complete(self, albums: dict):
+    def _on_background_scan_complete(self, albums: dict, folder: str, generation: int):
         if not albums:
             return  # never swap a working library for an empty one in the background
+        if folder != self.music_folder or generation != self._scan_generation:
+            return  # you changed folder or rescanned since - this result is out of date
+        if self.scanner and self.scanner.isRunning():
+            return
+        # Keep whatever you're looking at: a search or an artist page would
+        # otherwise turn back into the plain album grid.
+        grid_mode = self.grid_mode
+        artist = self.artist_filter_name
+        query = self.search_box.text()
         self.on_scan_complete(albums)
+        if grid_mode == "search" and len(query.strip()) >= 3:
+            self.filter_library(query)
+        elif grid_mode == "artist" and artist:
+            self.filter_library_by_artist(artist)
         added, removed = getattr(self, "_background_scan_counts", (0, 0))
         parts = []
         if added:
@@ -257,6 +276,7 @@ class LibraryMixin:
     def start_scan(self, folder: str):
         if self.scanner and self.scanner.isRunning():
             return
+        self._scan_generation += 1  # any background rescan still running is now out of date
         self.album_grid.clear()
         self.album_grid.update_height()
         self._clear_card_selection()
@@ -377,6 +397,11 @@ class LibraryMixin:
         if first_load:
             self._restore_queue_state()
             if resume_album_key:
+                if resume_album_key.startswith(self.MIX_KEY_PREFIX) and resume_album_key in self.album_tracks:
+                    # The mix was just regenerated from fresh history - show
+                    # the version you were actually playing, so its page and
+                    # Play button match what's playing.
+                    self.album_tracks[resume_album_key] = list(resume_tracks)
                 self.active_playing_tracks = resume_tracks
                 self.active_playing_album_key = resume_album_key
                 self._refresh_now_playing_outlines()

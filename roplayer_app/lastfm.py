@@ -460,6 +460,7 @@ class LastfmLoginDialog(QDialog):
             self.confirm_btn.setVisible(False)
             self.toggle_cb.setEnabled(False)
             self.logout_btn.setEnabled(False)
+            self._refresh_pending_row()  # hides it - nothing to send without a login
         else:
             self.connect_btn.setVisible(False)
             self.confirm_btn.setVisible(False)
@@ -826,16 +827,24 @@ class LastfmMixin:
         worker.start()
 
     # --- Love button ---------------------------------------------------------
+    def _get_lastfm_session(self):
+        # Like _get_lastfm_credentials, but loving songs works even with
+        # scrobbling switched off - only a login is needed.
+        sk = str(self.settings.value("lfm_sk", "") or "").strip()
+        if not LASTFM_API_KEY or not LASTFM_API_SECRET or not sk:
+            return None
+        return LASTFM_API_KEY, sk
+
     def _lastfm_username(self) -> str:
         # Needed to ask whether a song is already loved. Looked up once from
         # the session (user.getInfo) and remembered.
         name = str(self.settings.value("lfm_user", "") or "")
         if name or getattr(self, "_lfm_user_lookup_running", False):
             return name
-        creds = self._get_lastfm_credentials()
-        if creds is None:
+        session = self._get_lastfm_session()
+        if session is None:
             return ""
-        api_key, sk, _secret = creds
+        api_key, sk = session
         worker = LastfmWorker("user_info", {"method": "user.getInfo", "api_key": api_key, "sk": sk})
 
         def _done(success, msg, w=worker):
@@ -858,8 +867,9 @@ class LastfmMixin:
         self._love_track = (artist, title)
         self._set_love_button_state(False)
         logged_in = bool(self.settings.value("lfm_sk", None))
-        self.love_btn.setVisible(logged_in and artist != "Unknown Artist")
-        if not self.love_btn.isVisible():
+        show = logged_in and artist != "Unknown Artist"
+        self.love_btn.setVisible(show)
+        if not show:  # (isVisible() is always False before the window first appears)
             return
         username = self._lastfm_username()
         if not username:
@@ -883,11 +893,11 @@ class LastfmMixin:
 
     def toggle_love_current_track(self):
         track = getattr(self, "_love_track", None)
-        creds = self._get_lastfm_credentials()
-        if not track or creds is None:
+        session = self._get_lastfm_session()
+        if not track or session is None:
             self.show_toast("Log in to Last.fm to love songs")
             return
-        api_key, sk, _secret = creds
+        api_key, sk = session
         artist, title = track
         love = not getattr(self, "_love_track_loved", False)
         self._set_love_button_state(love)  # update right away; undone below if it fails

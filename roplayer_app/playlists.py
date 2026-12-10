@@ -4,6 +4,7 @@ import binascii
 import hashlib
 import json
 import os
+import random
 import re
 import time
 import uuid
@@ -90,22 +91,62 @@ class PlaylistsMixin:
             self.display_album_tracks_by_key(self.browsing_album_key)
         self._refresh_playlist_detail_if_open(key)
 
+    @staticmethod
+    def _remap_track_index(old_tracks: list, index: int, new_tracks: list) -> int:
+        # Where song `index` of old_tracks sits in new_tracks. If it was
+        # removed: the spot just before whatever followed it, so "next"
+        # carries on with that song (-1 = start of the list).
+        if 0 <= index < len(old_tracks) and old_tracks[index] in new_tracks:
+            return new_tracks.index(old_tracks[index])
+        for path in old_tracks[index + 1:]:
+            if path in new_tracks:
+                return new_tracks.index(path) - 1
+        return len(new_tracks) - 1
+
     def _sync_playing_playlist(self, key: str):
-        # If the edited playlist is the one playing, play from its new track
-        # list (reordered/added/removed songs) while staying on the same
-        # song - otherwise "next" follows the old order and the playing-row
-        # highlight lands on the wrong song.
+        # If the edited playlist is the one playing (or the one to go back
+        # to after the queue), play on from its new track list - otherwise
+        # "next" follows the old order, removed songs still play, and the
+        # playing-row highlight lands on the wrong song.
+        new_tracks = list(self.album_tracks.get(key, []))
+        ctx = self._queue_return_context
+        if ctx is not None and ctx[1] == key:
+            tracks, ctx_key, index = ctx
+            self._queue_return_context = (new_tracks, ctx_key, self._remap_track_index(tracks, index, new_tracks))
         if self.active_playing_album_key != key:
             return
-        new_tracks = list(self.album_tracks.get(key, []))
         old = self.active_playing_tracks
-        current = old[self.current_track_index] if 0 <= self.current_track_index < len(old) else None
-        if current is None or current not in new_tracks:
-            return  # the playing song was removed - finish it, then carry on from the new list
+        self.current_track_index = self._remap_track_index(old, self.current_track_index, new_tracks)
         self.active_playing_tracks = new_tracks
-        self.current_track_index = new_tracks.index(current)
         if self.playback_mode == 3:
+            self._remap_shuffle_order(old, new_tracks)
+
+    def _remap_shuffle_order(self, old_tracks: list, new_tracks: list):
+        # Keeps the shuffle going instead of starting over: songs already
+        # played this round stay played, upcoming ones keep their order,
+        # and newly added songs are slotted in at random.
+        order, pos = self.shuffle_order, self.shuffle_position
+        if self._shuffle_order_for_tracks is not old_tracks or not order:
             self._regenerate_shuffle_order()
+            return
+        first_index = {}
+        for i, path in enumerate(new_tracks):
+            first_index.setdefault(path, i)
+        used, played, upcoming = set(), [], []
+        for n, old_i in enumerate(order):
+            if not (0 <= old_i < len(old_tracks)):
+                continue
+            new_i = first_index.get(old_tracks[old_i])
+            if new_i is None or new_i in used:
+                continue
+            used.add(new_i)
+            (played if n <= pos else upcoming).append(new_i)
+        for i in range(len(new_tracks)):
+            if i not in used:
+                upcoming.insert(random.randint(0, len(upcoming)), i)
+        self.shuffle_order = played + upcoming
+        self.shuffle_position = len(played) - 1
+        self._shuffle_order_for_tracks = new_tracks
 
     def _sync_user_playlists_into_library(self):
         # Mirrors every saved playlist into album_tracks/album_display_meta

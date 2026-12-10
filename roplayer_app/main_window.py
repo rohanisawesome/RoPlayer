@@ -364,6 +364,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self._sleep_tick.setInterval(1000)
         self._sleep_tick.timeout.connect(self._on_sleep_tick)
         self._sleep_deadline = 0.0
+        self._scan_generation = 0  # bumped by every real scan - see LibraryMixin
         self._sleep_fade_factor = 1.0
 
         # --- State ---------------------------------------------------------
@@ -1989,7 +1990,14 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self.grid_mode = "search"
         # Results show in the Library tab - go there if you searched from
         # somewhere else (Home, Playlists, Lyrics...), or nothing would show.
-        if self.view_stack.currentIndex() != self.TAB_LIBRARY:
+        current = self.view_stack.currentIndex()
+        if current not in (self.TAB_HOME, self.TAB_LIBRARY, self.TAB_ARTISTS, self.TAB_PLAYLISTS):
+            # In Lyrics/Queue/Showcase/a playlist page: leave it the normal
+            # way (brings the tab bar back), landing straight on Library -
+            # a second page switch during the fade would be ignored.
+            self.active_top_level_tab = self.TAB_LIBRARY
+            self.close_current_view()
+        elif current != self.TAB_LIBRARY:
             self.switch_top_level_tab(self.TAB_LIBRARY)
 
         # Results in this order: artists, playlists, albums, then songs.
@@ -2214,7 +2222,9 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
             self._search_debounce.stop()
             self.handle_artist_card_clicked(card.album_key)
             return
-        if card.mode == "playlist" and self.grid_mode == "search":
+        if card.mode == "playlist" and self.album_grid.isAncestorOf(card):
+            # A playlist in search results (other playlist cards, e.g. on
+            # Home, keep their usual double-click behaviour).
             self.open_playlist_detail_view(card.album_key)
             return
         if card.mode == "track":

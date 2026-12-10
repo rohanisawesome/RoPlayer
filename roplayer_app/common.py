@@ -75,7 +75,7 @@ ARTIST_STATS_MAX_AGE_SECONDS = 1 * 86400
 ARTIST_BIO_MAX_AGE_SECONDS = 90 * 86400
 ORG_NAME = "RoPlayer"
 APP_NAME = "RoPlayer"
-APP_VERSION = "1.2.6"
+APP_VERSION = "1.2.7"
 APP_REPO_URL = "https://github.com/rohanisawesome/RoPlayer"
 USER_AGENT = f"RoPlayer/{APP_VERSION} (+{APP_REPO_URL})"
 

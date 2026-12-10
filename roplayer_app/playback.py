@@ -263,7 +263,9 @@ class PlaybackMixin:
             self.settings.remove("resume_queue_return")
 
     def _restore_queue_state(self):
-        self._queue_restored = True
+        # The flag goes on only at the end: refreshing the queue panel saves
+        # the queue, and saving mid-restore would wipe the saved return point.
+        self._queue_restored = False
         def load(name):
             try:
                 return json.loads(self.settings.value(name, "") or "null")
@@ -278,6 +280,7 @@ class PlaybackMixin:
             self._queue_return_context = ([p for p in ctx[0] if isinstance(p, str)], ctx[1], ctx[2])
         if self.play_queue:
             self._refresh_queue_panel()
+        self._queue_restored = True
 
     def _resolve_resume_target(self) -> tuple:
         # Pure lookup, no side effects - just figures out what (if
@@ -520,8 +523,13 @@ class PlaybackMixin:
             self.audio_output.setVolume(level)
             device = self.chromecast_device
             if device is not None:
-                self._cast_last_volume_set_ts = time.monotonic()
-                self._run_cast_call("sleep fade restore", lambda: device.set_volume(level))
+                # A moment later, so the speaker has paused first - otherwise
+                # it can blast back to full volume for a second.
+                def _restore_speaker(d=device, lvl=level):
+                    if self.chromecast_device is d:
+                        self._cast_last_volume_set_ts = time.monotonic()
+                        self._run_cast_call("sleep fade restore", lambda: d.set_volume(lvl))
+                QTimer.singleShot(1500, _restore_speaker)
 
     def _cancel_sleep_timer_from_button(self):
         self._reset_sleep_timer_menu_to_off()
@@ -885,7 +893,9 @@ class PlaybackMixin:
         self._animate_label_emphasis(self.time_total_lbl, "time_total", adjusting, rest_alpha=0.6)
 
     def change_volume(self, value: int):
-        self.audio_output.setVolume(value / 100.0)
+        # During a sleep-timer fade the actual output stays faded down.
+        fade = self._sleep_fade_factor
+        self.audio_output.setVolume(value / 100.0 * fade)
         self.volume_label.setText(f"Vol: {value}%")
         self._mpris_notify({"Volume": value / 100.0})
         self.settings.setValue("volume_pct", value)
@@ -898,7 +908,7 @@ class PlaybackMixin:
             self._cast_last_volume_set_ts = time.monotonic()
             # Dragging the slider fires this many times a second - only
             # send the latest level, a moment after it stops changing.
-            self._pending_cast_volume = value / 100.0
+            self._pending_cast_volume = value / 100.0 * fade
             if getattr(self, "_cast_volume_timer", None) is None:
                 self._cast_volume_timer = QTimer(self)
                 self._cast_volume_timer.setSingleShot(True)

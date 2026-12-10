@@ -113,7 +113,7 @@ class CastMixin:
                 pass
             return
         self.chromecast_browser = browser  # kept alive for the connection, like a manual scan
-        self.connect_to_chromecast(cast)
+        self.connect_to_chromecast(cast, auto=True)
 
     def _handle_chromecast_scan_failure(self, error_message: str):
         self.status_label.setText(f"Chromecast scan error: {error_message}")
@@ -136,9 +136,14 @@ class CastMixin:
 
         menu.exec(self.options_btn.mapToGlobal(QPoint(0, self.options_btn.height())))
 
-    def connect_to_chromecast(self, cast):
-        self.status_label.setText(f"Connecting to {cast.name}...")
-        self.status_label.setVisible(True)
+    def connect_to_chromecast(self, cast, auto: bool = False):
+        # auto=True: the quiet reconnect at launch - it must not disturb a
+        # speaker that's busy, or change its volume / load a song while
+        # nothing is playing here.
+        self._cast_connect_auto = auto
+        if not auto:
+            self.status_label.setText(f"Connecting to {cast.name}...")
+            self.status_label.setVisible(True)
 
         def connect():
             # cast.wait() blocks doing network I/O to resolve/handshake with
@@ -146,6 +151,14 @@ class CastMixin:
             # window freezes (and, if it also raises, can hard-crash Qt).
             try:
                 cast.wait()
+                if auto and not cast.is_idle:
+                    # Someone's using the speaker (e.g. Spotify from a phone) - leave it be.
+                    try:
+                        cast.disconnect(timeout=0)
+                    except Exception:
+                        pass
+                    self.chromecast_connect_failed.emit(f"{cast.name} is busy - not reconnecting")
+                    return
                 media_controller = _RepeatAwareMediaController(on_repeat_mode=self.chromecast_repeat_mode.emit)
                 cast.register_handler(media_controller)
 
@@ -199,6 +212,17 @@ class CastMixin:
         # Avoid playing through both the laptop and the cast device at once.
         self.audio_output.setMuted(True)
 
+        auto = getattr(self, "_cast_connect_auto", False)
+        self._cast_connect_auto = False
+        if auto and not self.is_playing:
+            # Reconnected by itself at launch with nothing playing: don't
+            # touch the speaker until you press Play (the speaker's own
+            # volume shows on the slider via its status updates).
+            self.status_label.setText(f"✅ Connected to {cast.name} (play a song to cast)")
+            self.chromecast_lyric_delay_ms = 0
+            self._chromecast_delay_timer.start()
+            return
+
         # Match the speaker's volume to the current slider position, rather
         # than leaving it at whatever it happened to already be set to.
         try:
@@ -234,6 +258,13 @@ class CastMixin:
         print(f"[Chromecast Error] {error_message}")  # Debug
         self.chromecast_device = None
         self.cast_media_controller = None
+        if getattr(self, "_cast_connect_auto", False) and self.chromecast_browser:
+            # The launch-time reconnect gave up - stop its discovery too.
+            try:
+                pychromecast.discovery.stop_discovery(self.chromecast_browser)
+            except Exception:
+                pass
+            self.chromecast_browser = None
 
     def _handle_chromecast_media_status(self, status_text: str):
         # The listener fires on every status tick (including things like
@@ -371,6 +402,8 @@ class CastMixin:
             return
         if time.monotonic() - self._cast_last_volume_set_ts < 1.5:
             return
+        if self._sleep_fade_factor < 1.0:
+            return  # that's the sleep timer fading the speaker - not a real volume change
         value = round(level * 100)
         if value == self.volume_slider.value():
             return
