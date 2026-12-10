@@ -44,10 +44,11 @@ from typing import Optional
 from roplayer_app.cards import AlbumCardWidget, PlaylistDetailListWidget, PlaylistTrackRowWidget
 from roplayer_app.common import (
     CARD_SIZE,
-    GRID_SIZE,
-    SUPPORTED_EXTENSIONS,
+    COVER_SIZE,
     format_time,
+    GRID_SIZE,
     read_track_tags,
+    SUPPORTED_EXTENSIONS,
 )
 from roplayer_app.widgets import (
     AutoHeightIconGrid,
@@ -189,6 +190,7 @@ class PlaylistsMixin:
                 "added_ts": record.get("created_ts", 0),
                 "is_mix": True,
                 "mix_style": "playlist",
+                "playlist_id": playlist_id,  # lets Home draw the real cover (see _home_card_pixmap)
             }
 
     def _playlist_cover_colors(self, playlist_id: str) -> tuple:
@@ -203,18 +205,18 @@ class PlaylistsMixin:
         index = int(digest[:8], 16) % len(self.PLAYLIST_COVER_PALETTE)
         return self.PLAYLIST_COVER_PALETTE[index]
 
-    def _playlist_cover_pixmap(self, playlist_id: str, record: dict) -> QPixmap:
+    def _playlist_cover_pixmap(self, playlist_id: str, record: dict, size: int = COVER_SIZE) -> QPixmap:
         # A user-picked custom image (see set_playlist_cover_image()) wins
         # if one's been set; otherwise falls back to a generated gradient
         # tile in this playlist's own stable palette color.
         cover_b64 = record.get("cover_bytes")
         if cover_b64:
             try:
-                return self.cover_bytes_to_pixmap(base64.b64decode(cover_b64))
+                return self.cover_bytes_to_pixmap(base64.b64decode(cover_b64), size=size)
             except (ValueError, binascii.Error):
                 pass  # corrupt/truncated data somehow - fall through to the generated cover
         return self.generate_mix_cover_pixmap(
-            style="playlist", override_colors=self._playlist_cover_colors(playlist_id)
+            style="playlist", override_colors=self._playlist_cover_colors(playlist_id), size=size
         )
 
     def create_playlist(self, name: str, initial_track_paths: Optional[list] = None) -> str:
@@ -339,6 +341,25 @@ class PlaylistsMixin:
             self.is_playing = False
             self._refresh_now_playing_outlines(force=True)
             self._refresh_playlist_detail_play_button()
+            # Nothing is loaded anymore: clear the player bar, the speaker,
+            # the desktop media controls, and the saved resume point.
+            if self.chromecast_device and self.cast_media_controller and self._cast_loaded_path is not None:
+                self._send_cast_media_command({"type": "STOP"})
+                self._cast_loaded_path = None
+            self.now_playing_label.setText("Nothing playing")
+            self.now_playing_artist_label.setText("")
+            self.now_playing_art.clear()
+            self.love_btn.setVisible(False)
+            self.timeline_slider.setRange(0, 0)
+            self.time_elapsed_lbl.setText("0:00")
+            self.time_total_lbl.setText("0:00")
+            self._mpris_clear()
+            for name in ("resume_album_key", "resume_track_row", "resume_track_path", "resume_position_ms", "resume_tracks"):
+                self.settings.remove(name)
+        ctx = self._queue_return_context
+        if ctx is not None and ctx[1] == key:
+            self._queue_return_context = None  # the queue can't go back to a playlist that's gone
+            self._save_queue_state()
 
     def export_playlist_as_m3u(self, playlist_id: str):
         record = self.user_playlists.get(playlist_id)

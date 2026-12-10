@@ -75,7 +75,7 @@ ARTIST_STATS_MAX_AGE_SECONDS = 1 * 86400
 ARTIST_BIO_MAX_AGE_SECONDS = 90 * 86400
 ORG_NAME = "RoPlayer"
 APP_NAME = "RoPlayer"
-APP_VERSION = "1.2.8"
+APP_VERSION = "1.2.9"
 APP_REPO_URL = "https://github.com/rohanisawesome/RoPlayer"
 USER_AGENT = f"RoPlayer/{APP_VERSION} (+{APP_REPO_URL})"
 
@@ -134,23 +134,42 @@ def read_track_tags(path: str):
         pass
     return artist.strip(), (album.strip() if album else None), year, cover_bytes
 
-def read_track_title(path: str) -> Optional[str]:
-    # Lighter than read_track_tags() - just the embedded title tag,
-    # skipping cover art extraction (which needs a separate, heavier
-    # MutagenFile(path) call) since this runs once per TRACK during a
-    # scan, not once per album. Falls back to the filename (handled by
-    # the caller) for files with no title tag - e.g. downloaded/renamed
-    # files that were never actually tagged with one.
+def _leading_int(value) -> int:
+    # "3", "3/12", "03" -> 3; anything unreadable -> 0
+    match = re.match(r"\s*(\d+)", str(value or ""))
+    return int(match.group(1)) if match else 0
+
+
+def read_track_info(path: str) -> dict:
+    """Per-track tags the scanner needs, from one light read (no cover art):
+    title (or None), track and disc numbers (0 if missing), album artist,
+    artist and album."""
+    info = {"title": None, "track": 0, "disc": 0, "albumartist": None, "artist": None, "album": None}
     try:
         easy_audio = MutagenFile(path, easy=True)
         tags = easy_audio.tags if easy_audio and easy_audio.tags else {}
         if "title" in tags:
-            title = str(tags["title"][0]).strip()
-            if title:
-                return title
+            info["title"] = str(tags["title"][0]).strip() or None
+        if "tracknumber" in tags:
+            info["track"] = _leading_int(tags["tracknumber"][0])
+        if "discnumber" in tags:
+            info["disc"] = _leading_int(tags["discnumber"][0])
+        if "albumartist" in tags:
+            info["albumartist"] = str(tags["albumartist"][0]).strip() or None
+        if "artist" in tags:
+            info["artist"] = str(tags["artist"][0]).strip() or None
+        if "album" in tags:
+            info["album"] = str(tags["album"][0]).strip() or None
     except Exception:
         pass
-    return None
+    return info
+
+
+def natural_sort_key(text: str):
+    # "Disc 2" before "Disc 10", "track 9" before "track 10".
+    # isdecimal, not isdigit: "²" is a digit but int() can't read it.
+    return [int(part) if part.isdecimal() else part.lower() for part in re.split(r"(\d+)", text)]
+
 
 # Downloaders (yt-dlp and similar) often swap characters that Windows forbids in
 # filenames - < > : " / \ | ? * - for visually-similar fullwidth Unicode punctuation

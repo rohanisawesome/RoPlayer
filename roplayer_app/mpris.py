@@ -426,6 +426,12 @@ class MprisMixin:
             return
         GLib.idle_add(self._mpris_service.apply_update, None, changed_props)
 
+    def _mpris_clear(self):
+        # Nothing loaded anymore - clear the desktop widget's title/art too.
+        if not HAS_DBUS_PYTHON or self._mpris_service is None:
+            return
+        self._mpris_notify({"PlaybackStatus": "Stopped", "Metadata": dbus.Dictionary({}, signature="sv")})
+
     def _mpris_notify_seeked(self):
         if not HAS_DBUS_PYTHON or self._mpris_service is None:
             return

@@ -1,17 +1,20 @@
 """Scanning the music folder (LibraryScanner) and the library cache."""
 import base64
+from collections import Counter
 import binascii
 import hashlib
 import json
 import os
+import re
 from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QThread, Qt, pyqtSignal
 from PyQt6.QtGui import QIcon, QImage, QImageReader
 from PyQt6.QtWidgets import QFileDialog
 from typing import Optional
 from roplayer_app.common import (
     app_data_dir,
+    natural_sort_key,
+    read_track_info,
     read_track_tags,
-    read_track_title,
     SUPPORTED_EXTENSIONS,
     write_json_atomic,
 )
@@ -45,6 +48,11 @@ def shrink_cover_bytes(data: bytes, max_px: int = CACHED_COVER_MAX_PX) -> bytes:
     else:
         image.save(out_buffer, "JPEG", 90)
     return bytes(out) if out.size() else data
+
+
+# Bumped when the scanner starts grouping/ordering albums differently, so a
+# library cached by an older version gets rescanned once (in the background).
+SCANNER_VERSION = 2
 
 
 class LibraryChangeChecker(QThread):
@@ -100,10 +108,14 @@ class LibraryScanner(QThread):
             # from their tags.
             folders: dict[str, list[str]] = {}
             folder_mtimes: dict[str, float] = {}
+            folder_images: dict[str, list[str]] = {}
             root_folder = os.path.normpath(self.root_folder)
             for root, dirs, files in os.walk(self.root_folder):
-                dirs.sort()
-                matching = [f for f in sorted(files) if os.path.splitext(f)[1].lower() in SUPPORTED_EXTENSIONS]
+                dirs.sort(key=natural_sort_key)
+                matching = [f for f in sorted(files, key=natural_sort_key)
+                            if os.path.splitext(f)[1].lower() in SUPPORTED_EXTENSIONS]
+                folder_images[os.path.normpath(root)] = [
+                    f for f in files if os.path.splitext(f)[1].lower() in (".jpg", ".jpeg", ".png")]
                 if not matching:
                     continue
                 folder_key = os.path.normpath(root)
@@ -114,46 +126,128 @@ class LibraryScanner(QThread):
                 except OSError:
                     folder_mtimes[folder_key] = 0.0
 
-            albums: dict[str, dict] = {}
+            # 1) Read each folder (one album, or one disc of one).
+            folder_infos = []
             total = len(folders)
             for index, (folder_key, paths) in enumerate(folders.items(), start=1):
-                # Loose files directly in the library folder itself.
-                folder_name = "Singles" if folder_key == root_folder else os.path.basename(folder_key)
-                artist, album_title, year, cover_bytes = read_track_tags(paths[0])
-                if not album_title:
-                    album_title = folder_name
-
-                # One extra tag read per track (title only, no cover art)
-                # so real embedded titles (e.g. from Picard) are used
-                # instead of always falling back to the filename - paths
-                # with no title tag simply aren't added here, and the
-                # caller falls back to the filename for those.
-                track_titles = {}
-                for p in paths:
-                    title = read_track_title(p)
-                    if title:
-                        track_titles[p] = title
-
-                added_ts = folder_mtimes.get(folder_key, 0.0)
-                key = f"{artist.lower()}|||{year}|||{album_title.lower()}"
-                if key in albums:
-                    albums[key]["paths"].extend(paths)
-                    albums[key]["track_titles"].update(track_titles)
-                    albums[key]["added_ts"] = max(albums[key].get("added_ts", 0.0), added_ts)
-                else:
-                    albums[key] = {
-                        "title": album_title,
-                        "artist": artist,
-                        "year": year,
-                        "paths": paths,
-                        "cover_bytes": cover_bytes,
-                        "track_titles": track_titles,
-                        "added_ts": added_ts,
-                    }
+                folder_infos.append(self._read_folder(folder_key, paths, root_folder, folder_images, folder_mtimes))
                 self.progress.emit(index, total)
+
+            # 2) Group folders into albums.
+            albums: dict[str, dict] = {}
+            for info in folder_infos:
+                group_artist = info["album_artist"] or info["artist"]
+                key = f"{group_artist.lower()}|||{info['year']}|||{info['title'].lower()}{info['key_suffix']}"
+                self._add_folder_to_album(albums, key, info, group_artist)
+
+            # 3) A disc folder whose tracks lack the album-artist tag joins
+            # the matching album that has it (same title/year, shared artists).
+            for key in [k for k, r in albums.items() if not r["has_album_artist"]]:
+                record = albums[key]
+                for other_key, other in albums.items():
+                    if (other_key != key and other["has_album_artist"] and other["base"] == record["base"]
+                            and (record["artist"].lower() == other["artist"].lower()
+                                 or record["track_artists"] & other["track_artists"])):
+                        for info in record["folders"]:
+                            self._add_folder_to_album(albums, other_key, info, other["artist"])
+                        del albums[key]
+                        break
+
+            # 4) Order each album's songs: disc (or which folder - CD1, CD2...
+            # when there are no disc tags), then track number, then filename.
+            for record in albums.values():
+                ordered = []
+                for folder_number, info in enumerate(record["folders"], start=1):
+                    for position, p in enumerate(info["paths"]):
+                        disc, track = info["order"][p]
+                        ordered.append(((disc or folder_number, track or 10**6, folder_number, position), p))
+                ordered.sort(key=lambda pair: pair[0])
+                record["paths"] = [p for _, p in ordered]
+                for field in ("folders", "has_album_artist", "base", "track_artists"):
+                    del record[field]
             self.scan_complete.emit(albums)
         except Exception as exc:
             self.scan_failed.emit(str(exc))
+
+    DISC_FOLDER_RE = re.compile(r"(cd|disc|disk)\s*\d+", re.IGNORECASE)
+
+    def _read_folder(self, folder_key, paths, root_folder, folder_images, folder_mtimes) -> dict:
+        folder_name = "Singles" if folder_key == root_folder else os.path.basename(folder_key)
+        artist, album_title, year, cover_bytes = read_track_tags(paths[0])
+
+        # One light tag read per track (no cover art): real titles (e.g.
+        # from Picard), disc/track numbers, album artist, album.
+        infos = {p: read_track_info(p) for p in paths}
+        track_titles = {p: i["title"] for p, i in infos.items() if i["title"]}
+        album_artists = [i["albumartist"] for i in infos.values() if i["albumartist"]]
+        album_artist = Counter(album_artists).most_common(1)[0][0] if album_artists else None
+        # Track numbers only mean something if the folder is one album -
+        # a "Singles"/downloads folder keeps plain filename order.
+        album_tags = {(i["album"] or "").lower() for i in infos.values()}
+        one_album = len(album_tags) == 1 and "" not in album_tags
+        order = {p: (i["disc"], i["track"]) if one_album else (0, 0) for p, i in infos.items()}
+
+        is_disc_folder = bool(self.DISC_FOLDER_RE.fullmatch(folder_name.strip()))
+        if not album_title:
+            # Untagged: named after the folder (its parent for "CD1"/"Disc 2"),
+            # keyed by that folder's path - so untagged albums elsewhere that
+            # share a name don't merge, but the discs of one album do.
+            album_folder = os.path.dirname(folder_key) if is_disc_folder else folder_key
+            album_title = os.path.basename(album_folder) or folder_name
+            key_suffix = f"|||{album_folder}"
+        else:
+            key_suffix = ""
+
+        if not cover_bytes:
+            cover_bytes = self._find_cover(paths[1:], folder_key, folder_images.get(folder_key, []))
+
+        return {
+            "paths": list(paths), "artist": artist, "album_artist": album_artist, "title": album_title,
+            "year": year, "cover_bytes": cover_bytes, "track_titles": track_titles, "order": order,
+            "key_suffix": key_suffix, "added_ts": folder_mtimes.get(folder_key, 0.0),
+            "track_artists": {i["artist"].lower() for i in infos.values() if i["artist"]},
+        }
+
+    @staticmethod
+    def _add_folder_to_album(albums: dict, key: str, info: dict, group_artist: str):
+        record = albums.get(key)
+        if record is None:
+            record = albums[key] = {
+                "title": info["title"], "artist": group_artist, "year": info["year"], "paths": [],
+                "cover_bytes": None, "track_titles": {}, "added_ts": 0.0, "folders": [],
+                "has_album_artist": False, "track_artists": set(),
+                "base": (info["year"], info["title"].lower(), info["key_suffix"]),
+            }
+        record["folders"].append(info)
+        record["paths"].extend(info["paths"])
+        record["track_titles"].update(info["track_titles"])
+        record["track_artists"] |= info["track_artists"]
+        record["has_album_artist"] = record["has_album_artist"] or bool(info["album_artist"])
+        record["added_ts"] = max(record["added_ts"], info["added_ts"])
+        if not record["cover_bytes"]:
+            record["cover_bytes"] = info["cover_bytes"]
+
+    COVER_FILE_NAMES = ("cover", "folder", "front", "album", "albumart")
+
+    @staticmethod
+    def _find_cover(other_paths: list, folder: str, image_files: list) -> Optional[bytes]:
+        # The first song had no embedded art: try the others, then a cover
+        # image saved in the folder (cover.jpg, folder.png, ...).
+        for p in other_paths[:10]:
+            cover = read_track_tags(p)[3]
+            if cover:
+                return cover
+        named = sorted(f for f in image_files if os.path.splitext(f)[0].lower() in LibraryScanner.COVER_FILE_NAMES)
+        # A cover-named image, or the folder's only image (not e.g. one of
+        # several booklet scans).
+        candidates = named or (image_files if len(image_files) == 1 else [])
+        for name in candidates[:1]:
+            try:
+                with open(os.path.join(folder, name), "rb") as f:
+                    return f.read()
+            except OSError:
+                pass
+        return None
 
 
 class LibraryMixin:
@@ -180,7 +274,12 @@ class LibraryMixin:
                 # background whether songs were added/removed since, and
                 # quietly rescan if so.
                 self.on_scan_complete(cached_albums)
-                self._check_library_for_changes(last_folder, cache_mtime)
+                if getattr(self, "_loaded_cache_scanner_version", 1) != SCANNER_VERSION:
+                    # Cached by an older scanner: rescan once in the background
+                    # so albums get the newer grouping/track order.
+                    self._on_library_change_check(last_folder, True, 0, 0)
+                else:
+                    self._check_library_for_changes(last_folder, cache_mtime)
             else:
                 self.start_scan(last_folder)
 
@@ -199,6 +298,7 @@ class LibraryMixin:
         # different library since it was written, it doesn't apply here.
         if cached.get("folder") != folder:
             return None
+        self._loaded_cache_scanner_version = cached.get("scanner_version", 1)
 
         try:
             albums = {}
@@ -266,7 +366,8 @@ class LibraryMixin:
                     "track_titles": record.get("track_titles", {}),
                     "added_ts": record.get("added_ts", 0),
                 }
-            write_json_atomic(self._library_cache_path(), {"folder": folder, "albums": serializable_albums})
+            write_json_atomic(self._library_cache_path(),
+                              {"folder": folder, "scanner_version": SCANNER_VERSION, "albums": serializable_albums})
             # Only now that the new list is safely saved: delete covers no
             # album uses anymore (removed albums, changed art).
             for name in os.listdir(covers_dir):
@@ -279,6 +380,24 @@ class LibraryMixin:
             # Non-fatal - worst case we just re-scan next launch instead of
             # loading from cache.
             pass
+
+    def _migrate_pinned_albums(self, old_album_tracks: dict):
+        # An album's key can change on a rescan (e.g. now grouped by its
+        # album artist). Follow each pinned album to its new key through
+        # its songs, instead of silently dropping the pin.
+        changed = False
+        migrated = []
+        for key in self.pinned_album_keys:
+            if key not in self.album_tracks:
+                new_key = next((self.track_to_album_key[p] for p in old_album_tracks.get(key, [])
+                                if p in self.track_to_album_key), None)
+                if new_key:
+                    key, changed = new_key, True
+            if key not in migrated:
+                migrated.append(key)
+        if changed:
+            self.pinned_album_keys = migrated
+            self.settings.setValue("pinned_albums", json.dumps(migrated))
 
     def _check_library_for_changes(self, folder: str, cache_mtime: float):
         # Only real albums (playlists/mixes live in album_tracks too).
@@ -349,6 +468,7 @@ class LibraryMixin:
         if self.scanner and self.scanner.isRunning():
             return
         self._scan_generation += 1  # any background rescan still running is now out of date
+        self.library_sort_row.setVisible(False)  # nothing to sort while the grid is empty
         self.album_grid.clear()
         self.album_grid.update_height()
         self._clear_card_selection()
@@ -391,6 +511,11 @@ class LibraryMixin:
         self._finish_scan_ui()
 
     def on_scan_complete(self, albums: dict):
+        # Album keys / which files exist may have changed - re-derive them.
+        self._history_cache = None
+        self._path_exists_cache = None
+        self._home_pixmap_cache = None  # old covers' pixmaps - don't keep them alive forever
+        old_album_tracks = self.album_tracks
         self.album_tracks = {}
         self.track_to_album_key = {}
         self.album_display_meta = {}
@@ -398,6 +523,7 @@ class LibraryMixin:
         self.track_titles = {}
         if not albums:
             self.status_label.setText("No supported audio files found.")
+            self.library_sort_row.setVisible(False)
             self._finish_scan_ui()
             return
         self.status_label.setVisible(False)
@@ -420,11 +546,13 @@ class LibraryMixin:
                 "pixmap": pixmap,
                 "cover_bytes": record["cover_bytes"],
                 "added_ts": record.get("added_ts", 0),
+                "year": record.get("year", 9999),
             }
             sortable.append((record["artist"].lower(), record["year"], record["title"].lower(), key))
         
         sortable.sort(key=lambda row: (row[0], row[1], row[2]))
         self.sorted_album_keys = [row[3] for row in sortable]
+        self._migrate_pinned_albums(old_album_tracks)
 
         # Resolved *before* the grid is (re)built below, on the very first
         # library load this launch only - pre-setting browsing_album_key

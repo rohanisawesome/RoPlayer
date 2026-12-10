@@ -176,6 +176,16 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
     # the sort button built in _build_playlists_view(). Persisted (see
     # "playlist_sort_mode" in __init__) so the choice sticks across
     # launches instead of always resetting to alphabetical.
+    LIBRARY_SORT_MODES = ("artist", "title", "year_new", "year_old", "added", "played")
+    LIBRARY_SORT_LABELS = {
+        "artist": "Artist",
+        "title": "Album Title",
+        "year_new": "Year (Newest)",
+        "year_old": "Year (Oldest)",
+        "added": "Recently Added",
+        "played": "Most Played",
+    }
+
     PLAYLIST_SORT_MODES = ("alphabetical", "most_listened", "newest", "oldest")
     PLAYLIST_SORT_LABELS = {
         "alphabetical": "Alphabetical",
@@ -853,6 +863,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
 
         logo_mark = QLabel("\u266a", bar)
         logo_mark.setObjectName("LogoMark")
+        self.logo_mark = logo_mark  # its accent color is set per song in apply_theme
         logo_mark.setFixedSize(26, 26)
         logo_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
@@ -1371,6 +1382,22 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         scroll_layout.addWidget(self.pinned_grid)
         scroll_layout.addWidget(self.status_label)
         scroll_layout.addWidget(self.scan_progress_bar)
+        # Sort button for the album grid (hidden during a search or on an artist page).
+        self.library_sort_mode = self.settings.value("library_sort_mode", "artist")
+        if self.library_sort_mode not in self.LIBRARY_SORT_MODES:
+            self.library_sort_mode = "artist"
+        self.library_sort_row = QWidget()
+        sort_row_layout = QHBoxLayout(self.library_sort_row)
+        sort_row_layout.setContentsMargins(0, 0, 4, 4)
+        sort_row_layout.addStretch(1)
+        self.library_sort_btn = QPushButton("", self.library_sort_row)
+        self.library_sort_btn.setObjectName("PlaylistSortButton")  # same look as the Playlists page's
+        self.library_sort_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.library_sort_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.library_sort_btn.clicked.connect(self.show_library_sort_menu)
+        sort_row_layout.addWidget(self.library_sort_btn)
+        self._update_library_sort_button_text()
+        scroll_layout.addWidget(self.library_sort_row)
         scroll_layout.addWidget(self.album_grid)
         scroll_layout.addWidget(self.artist_top_songs_section)
         # Claims any leftover vertical space itself, rather than leaving
@@ -1854,11 +1881,55 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         # their normal alphabetical spot, rather than being pulled out of
         # the library entirely. Both copies pick up the star badge
         # automatically via _add_card's set_pinned() call below.
-        for key in self.sorted_album_keys:
+        self.library_sort_row.setVisible(bool(self.sorted_album_keys))
+        for key in self._library_display_order():
             meta = self.album_display_meta[key]
             self._add_card(key, "album", meta["title"], meta["artist"], meta["pixmap"])
         self.album_grid.update_height()
         self._refresh_now_playing_outlines(force=True)
+
+    def _library_display_order(self) -> list:
+        # The Library grid's album order for the chosen sort. sorted_album_keys
+        # (artist, year, title) is the base order and the tie-breaker.
+        keys = list(self.sorted_album_keys)
+        meta = self.album_display_meta
+        mode = self.library_sort_mode
+        if mode == "title":
+            keys.sort(key=lambda k: meta[k]["title"].lower())
+        elif mode == "year_new":
+            keys.sort(key=lambda k: -meta[k].get("year", 9999) if meta[k].get("year", 9999) != 9999 else 1)  # unknown years last
+        elif mode == "year_old":
+            keys.sort(key=lambda k: meta[k].get("year", 9999))
+        elif mode == "added":
+            keys.sort(key=lambda k: -(meta[k].get("added_ts") or 0))
+        elif mode == "played":
+            counts = self.get_album_play_counts()
+            keys.sort(key=lambda k: -counts.get(k, 0))
+        return keys
+
+    def show_library_sort_menu(self):
+        menu = QMenu(self)
+        group = QActionGroup(menu)
+        group.setExclusive(True)
+        for mode in self.LIBRARY_SORT_MODES:
+            action = QAction(self.LIBRARY_SORT_LABELS[mode], menu, checkable=True)
+            action.setChecked(mode == self.library_sort_mode)
+            action.triggered.connect(lambda checked=False, m=mode: self.set_library_sort_mode(m))
+            group.addAction(action)
+            menu.addAction(action)
+        menu.exec(self.library_sort_btn.mapToGlobal(QPoint(0, self.library_sort_btn.height())))
+
+    def set_library_sort_mode(self, mode: str):
+        if mode not in self.LIBRARY_SORT_MODES or mode == self.library_sort_mode:
+            return
+        self.library_sort_mode = mode
+        self.settings.setValue("library_sort_mode", mode)
+        self._update_library_sort_button_text()
+        if self.grid_mode == "album":
+            self.rebuild_album_grid()
+
+    def _update_library_sort_button_text(self):
+        self.library_sort_btn.setText(f"\u2195  {self.LIBRARY_SORT_LABELS[self.library_sort_mode]}")
 
     def rebuild_pinned_grid(self):
         self.pinned_grid.clear()
@@ -1988,6 +2059,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self.album_grid.clear()
         self._clear_card_selection()
         self.grid_mode = "search"
+        self.library_sort_row.setVisible(False)
         # Results show in the Library tab - go there if you searched from
         # somewhere else (Home, Playlists, Lyrics...), or nothing would show.
         current = self.view_stack.currentIndex()
@@ -2646,6 +2718,16 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
     def _focus_search_box(self):
         self.search_box.setFocus(Qt.FocusReason.ShortcutFocusReason)
         self.search_box.selectAll()
+
+    def paintEvent(self, event):
+        # The window's background is the playing song's color (set by
+        # apply_theme). Painted here rather than through the stylesheet:
+        # changing the window's stylesheet restyles every widget in it,
+        # which took ~100ms on every song change.
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), getattr(self, "_theme_bg_color", QColor(18, 20, 24)))
+        painter.end()
+        super().paintEvent(event)
 
     def show_toast(self, text: str, duration_ms: Optional[int] = None):
         print(f"[Toast] {text}")  # Debug

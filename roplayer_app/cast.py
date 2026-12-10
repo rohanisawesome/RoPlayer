@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import http.server
+import ipaddress
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -627,7 +628,14 @@ class CastMixin:
 
     def start_local_http_server(self):
         if self.local_http_server:
-            return
+            bound_ip = self.local_http_server.server_address[0]
+            if bound_ip == "0.0.0.0" or bound_ip == self._get_lan_ip():
+                return
+            # This computer's address changed (Wi-Fi reconnect, VPN on/off...)
+            # since the server started - song URLs use the new one, so move
+            # the server there too.
+            print(f"[Chromecast] Network address changed from {bound_ip} - restarting media server")  # Debug
+            self._stop_local_http_server()
         player_self = self
 
         class Handler(http.server.SimpleHTTPRequestHandler):
@@ -685,10 +693,28 @@ class CastMixin:
                     return 0
                 return offset
 
+            def _client_allowed(self) -> bool:
+                # Speakers are on your home network: refuse anything coming
+                # from a public internet address. (Not limited to the one
+                # speaker's IP - speaker groups fetch from several devices.)
+                try:
+                    client = ipaddress.ip_address(self.client_address[0])
+                except ValueError:
+                    return False
+                if getattr(client, "ipv4_mapped", None):
+                    client = client.ipv4_mapped
+                return client.is_private or client.is_link_local or client.is_loopback
+
             def do_HEAD(self):
+                if not self._client_allowed():
+                    self.send_error(403, "Forbidden")
+                    return
                 self._serve(send_body=False)
 
             def do_GET(self):
+                if not self._client_allowed():
+                    self.send_error(403, "Forbidden")
+                    return
                 self._serve(send_body=True)
 
             def _serve(self, send_body):
@@ -775,15 +801,26 @@ class CastMixin:
             # stalls silently after the first fraction of a second - exactly
             # the "plays briefly then stops" symptom seen when connecting
             # partway through a song.
-            try:
-                self.local_http_server = _QuietThreadingHTTPServer(('0.0.0.0', self.local_server_port), Handler)
-            except OSError as e:
-                # Port taken (another RoPlayer, or some other app) - let the
-                # system pick a free one instead. The speaker is told the
-                # port in every song URL, so any port works.
-                print(f"[Chromecast] Port {self.local_server_port} unavailable ({e}) - using a free one")  # Debug
-                self.local_http_server = _QuietThreadingHTTPServer(('0.0.0.0', 0), Handler)
-                self.local_server_port = self.local_http_server.server_address[1]
+            # Listen only on the network address that faces the speaker
+            # (your Wi-Fi/LAN), not on every network this computer is on
+            # (VPN, Docker...). Falls back to all of them if that fails.
+            bind_ip = self._get_lan_ip()
+            if bind_ip.startswith("127."):
+                bind_ip = "0.0.0.0"
+            self.local_http_server = None
+            for host, port in ((bind_ip, self.local_server_port), (bind_ip, 0),
+                               ("0.0.0.0", self.local_server_port), ("0.0.0.0", 0)):
+                try:
+                    self.local_http_server = _QuietThreadingHTTPServer((host, port), Handler)
+                    break
+                except OSError as e:
+                    # Port taken (another RoPlayer, some other app) or the
+                    # address isn't usable - try the next option. The speaker
+                    # is told the port in every song URL, so any port works.
+                    print(f"[Chromecast] Can't listen on {host}:{port} ({e}) - trying another")  # Debug
+            if self.local_http_server is None:
+                raise OSError("no address/port available for the media server")
+            self.local_server_port = self.local_http_server.server_address[1]
             self.local_http_server.daemon_threads = True
             self.local_server_thread = threading.Thread(target=self.local_http_server.serve_forever, daemon=True)
             self.local_server_thread.start()

@@ -79,7 +79,7 @@ class PlayHistoryMixin:
         counts: dict[str, int] = {}
         for record in self.get_recent_plays():
             path = record.get("path")
-            if not path or path in existing or not os.path.exists(path):
+            if not path or path in existing or not self._path_exists(path):
                 continue
             counts[path] = counts.get(path, 0) + 1
         for path, count in counts.items():
@@ -184,13 +184,73 @@ class PlayHistoryMixin:
             # reads this back out.
             record["context_key"] = context_key
         try:
-            with open(self._play_history_path(), "a", encoding="utf-8") as f:
+            path_ = self._play_history_path()
+            with open(path_, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record) + "\n")
+            # Keep the in-memory copy current instead of re-reading the file.
+            cache = getattr(self, "_history_cache", None)
+            if cache is not None:
+                stat = os.stat(path_)
+                cache["records"].append(self._normalize_play_record(record))
+                cache["stamp"] = (stat.st_size, stat.st_mtime_ns)
         except OSError:
             # Non-fatal - worst case this one play just doesn't get
             # counted, same tolerance _save_library_cache uses for its
             # own writes.
             pass
+
+    def _normalize_play_record(self, record: dict) -> dict:
+        # The album a play belongs to comes from the song itself when it's
+        # in the library, so stats stay right even if an album's key
+        # changed since (e.g. it's now grouped by its album artist).
+        path = record.get("path")
+        # (getattr: this can run during startup, before the library is loaded)
+        album_key = getattr(self, "track_to_album_key", {}).get(path) if path else None
+        if album_key and album_key != record.get("album_key"):
+            record = dict(record, album_key=album_key)
+        return record
+
+    def _load_play_history(self) -> list:
+        # The whole log, oldest first - parsed once and reused until the
+        # file changes. Home alone used to re-read it ~13 times per refresh.
+        path = self._play_history_path()
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return []
+        stamp = (stat.st_size, stat.st_mtime_ns)
+        cache = getattr(self, "_history_cache", None)
+        if cache is not None and cache["stamp"] == stamp:
+            return cache["records"]
+        records = []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue  # a truncated/corrupt line - skip just that one
+                    if isinstance(record, dict):
+                        records.append(self._normalize_play_record(record))
+        except OSError:
+            return []
+        self._history_cache = {"stamp": stamp, "records": records}
+        return records
+
+    def _path_exists(self, path: str) -> bool:
+        # Songs in the scanned library are known to exist; only check the
+        # disk for others, and remember the answer until the next scan.
+        if path in getattr(self, "track_to_album_key", {}):
+            return True
+        cache = getattr(self, "_path_exists_cache", None)
+        if cache is None:
+            cache = self._path_exists_cache = {}
+        if path not in cache:
+            cache[path] = os.path.exists(path)
+        return cache[path]
 
     def get_recent_plays(self, limit: Optional[int] = None, since_ts: Optional[int] = None, until_ts: Optional[int] = None) -> list:
         # Returns raw play records, most recent first: [{"ts", "path", "album_key"}, ...].
@@ -200,25 +260,10 @@ class PlayHistoryMixin:
         # open-ended "since X" floor.
         # Malformed lines (a truncated write, a corrupt file, etc.) are
         # skipped individually rather than discarding the whole log.
-        records = []
-        try:
-            with open(self._play_history_path(), "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except ValueError:
-                        continue
-                    ts = record.get("ts", 0)
-                    if since_ts is not None and ts < since_ts:
-                        continue
-                    if until_ts is not None and ts >= until_ts:
-                        continue
-                    records.append(record)
-        except OSError:
-            return []
+        all_records = self._load_play_history()
+        records = [r for r in all_records
+                   if (since_ts is None or r.get("ts", 0) >= since_ts)
+                   and (until_ts is None or r.get("ts", 0) < until_ts)]
 
         records.reverse()  # file is oldest-first (append-only); callers want newest-first
         if limit is not None:
@@ -266,7 +311,7 @@ class PlayHistoryMixin:
         counts: dict = {}
         for record in self.get_recent_plays(since_ts=since_ts, until_ts=until_ts):
             path = record.get("path")
-            if not path or not os.path.exists(path):
+            if not path or not self._path_exists(path):
                 continue
             counts[path] = counts.get(path, 0) + 1
         return counts
@@ -352,7 +397,7 @@ class PlayHistoryMixin:
                 day_counts[day_key] = day_counts.get(day_key, 0) + 1
 
             path = record.get("path")
-            if not path or not os.path.exists(path):
+            if not path or not self._path_exists(path):
                 continue
             track_counts[path] = track_counts.get(path, 0) + 1
 
@@ -486,7 +531,7 @@ class PlayHistoryMixin:
             if ts is not None and (earliest_ts is None or ts < earliest_ts):
                 earliest_ts = ts
             path = record.get("path")
-            if not path or not os.path.exists(path):
+            if not path or not self._path_exists(path):
                 continue
             track_counts[path] = track_counts.get(path, 0) + 1
             stats["total_plays"] += 1

@@ -88,8 +88,23 @@ class ThemeMixin:
                     pass  # already destroyed by a grid rebuild since it was selected
         self._push_accent_to_now_playing_cards()
 
+        # Only these few things use the song's colors. They're set on just
+        # those widgets (and the background is painted by paintEvent), so
+        # the big stylesheet below never changes and is applied only once -
+        # re-applying it restyled every widget in the window on each song.
+        self._theme_bg_color = QColor(bg_hex)
+        self.update()
+        self.logo_mark.setStyleSheet(f"QLabel#LogoMark {{ background-color: {accent}; }}")
+        self.scan_progress_bar.setStyleSheet(
+            f"QProgressBar#LibraryScanProgress::chunk {{ background-color: {accent}; }}")
+        self.timeline_slider.setStyleSheet(
+            "QSlider#TimelineSlider::sub-page:horizontal { background: qlineargradient("
+            f"x1:0, y1:0, x2:1, y2:0, stop:0 {accent}, stop:1 #FFFFFF); }}")
+        if getattr(self, "_static_theme_applied", False):
+            return
+        self._static_theme_applied = True
+
         self.setStyleSheet(f"""
-            QMainWindow {{ background-color: {bg_hex}; }}
             /* QScrollArea (Library/Playlists/Artists page wrappers) has no
                color of its own - without this, its viewport paints an
                opaque background from the palette instead of letting this
@@ -103,7 +118,6 @@ class ThemeMixin:
                 border-bottom: 1px solid rgba(255, 255, 255, 0.06);
             }}
             QLabel#LogoMark {{
-                background-color: {accent};
                 border-radius: 7px;
                 font-size: 13px;
                 font-weight: 700;
@@ -232,7 +246,6 @@ class ThemeMixin:
                 margin-bottom: 6px;
             }}
             QProgressBar#LibraryScanProgress::chunk {{
-                background-color: {accent};
                 border-radius: 9px;
             }}
 
@@ -524,7 +537,6 @@ class ThemeMixin:
                 border-radius: 3px;
             }}
             QSlider#TimelineSlider::sub-page:horizontal {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {accent}, stop:1 #FFFFFF);
                 border-radius: 3px;
             }}
             QSlider#TimelineSlider::handle:horizontal {{

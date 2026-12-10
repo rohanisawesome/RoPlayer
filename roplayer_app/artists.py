@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import shutil
 import time
 from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtGui import (
@@ -200,6 +201,7 @@ class ArtistsMixin:
         self.album_grid.clear()
         self._clear_card_selection()
         self.grid_mode = "artist"
+        self.library_sort_row.setVisible(False)
         self.artist_filter_name = artist_name
 
         # normalize_track_title(track title) -> (album_key, track_path) for
@@ -345,9 +347,33 @@ class ArtistsMixin:
         # (see the picture_big comment there) - existing v2 photos are
         # correctly-matched but lower-res, and this saves them from
         # sticking around blurry until someone manually clears the cache.
-        cache_dir = os.path.join(data_dir, "artist_images_v3")
+        # v4: matching became exact-name only (no "closest artist with the
+        # most fans" guess), so photos picked by the older, looser rules -
+        # some of them the wrong person - are dropped and fetched again.
+        cache_dir = os.path.join(data_dir, "artist_images_v4")
+        if not os.path.isdir(cache_dir):
+            for old in ("artist_images", "artist_images_v2", "artist_images_v3"):
+                shutil.rmtree(os.path.join(data_dir, old), ignore_errors=True)
         os.makedirs(cache_dir, exist_ok=True)
         return cache_dir
+
+    ARTIST_PHOTO_MISS_RETRY_DAYS = 7
+
+    def _artist_photo_recently_missed(self, artist_name: str) -> bool:
+        # Deezer had no matching photo recently - don't ask again on every
+        # launch; try again after a week (it may have one by then).
+        try:
+            age = time.time() - os.path.getmtime(self._artist_image_cache_path(artist_name) + ".none")
+        except OSError:
+            return False
+        return age < self.ARTIST_PHOTO_MISS_RETRY_DAYS * 86400
+
+    def _on_artist_image_missing(self, artist_name: str):
+        try:
+            with open(self._artist_image_cache_path(artist_name) + ".none", "w"):
+                pass
+        except OSError:
+            pass
 
     def _artist_image_cache_path(self, artist_name: str) -> str:
         # Hashed rather than the raw name as the filename - artist names
@@ -803,12 +829,15 @@ class ArtistsMixin:
             self._artist_image_fetcher = None
 
         names_needing_fetch = [
-            g["name"] for g in groups if self._load_cached_artist_image(g["name"]) is None
+            g["name"] for g in groups
+            if not os.path.exists(self._artist_image_cache_path(g["name"]))
+            and not self._artist_photo_recently_missed(g["name"])
         ]
         if not names_needing_fetch:
             return
         fetcher = ArtistImageFetcher(names_needing_fetch)
         fetcher.image_fetched.connect(self._on_artist_image_fetched)
+        fetcher.image_missing.connect(self._on_artist_image_missing)
         fetcher.finished.connect(lambda f=fetcher: self._on_artist_image_fetch_finished(f))
         self._artist_image_fetcher = fetcher
         fetcher.start()

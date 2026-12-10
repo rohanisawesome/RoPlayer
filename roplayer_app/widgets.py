@@ -916,6 +916,7 @@ class FadingStackedWidget(QStackedWidget):
         self._is_animating = False
         self._old_idx = -1
         self._new_idx = -1
+        self._queued_idx: Optional[int] = None  # a switch asked for mid-fade - done right after it
         
         self.current_eff = None
         self.next_eff = None
@@ -934,11 +935,17 @@ class FadingStackedWidget(QStackedWidget):
         # Reporting the intended target here (rather than the stale old
         # value) is what that calling code actually wants.
         if self._is_animating:
-            return self._new_idx
+            return self._queued_idx if self._queued_idx is not None else self._new_idx
         return super().currentIndex()
 
     def setCurrentIndex(self, index: int):
-        if self.currentIndex() == index or self._is_animating:
+        if self._is_animating:
+            # Mid-fade (e.g. two quick tab clicks): remember the latest
+            # request and go there once this fade finishes, rather than
+            # silently ignoring it.
+            self._queued_idx = None if index == self._new_idx else index
+            return
+        if self.currentIndex() == index:
             return
             
         self._old_idx = self.currentIndex()
@@ -1023,6 +1030,10 @@ class FadingStackedWidget(QStackedWidget):
         self.anim_current = None
         self.anim_next = None
         self._is_animating = False
+
+        queued, self._queued_idx = self._queued_idx, None
+        if queued is not None and queued != super().currentIndex():
+            self.setCurrentIndex(queued)
 
 
 class MorphingPlayPauseButton(QPushButton):

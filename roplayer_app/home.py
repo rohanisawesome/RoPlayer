@@ -151,7 +151,7 @@ class HomeMixin:
         for record in self.get_recent_plays():
             path = record.get("path")
             ts = record.get("ts")
-            if not path or ts is None or not os.path.exists(path):
+            if not path or ts is None or not self._path_exists(path):
                 continue
 
             album_key = record.get("album_key")
@@ -263,7 +263,7 @@ class HomeMixin:
             removed = set(overrides.get("removed", []))
             track_paths = [p for p in track_paths if p not in removed]
             for path in overrides.get("added", []):
-                if path not in track_paths and os.path.exists(path):
+                if path not in track_paths and self._path_exists(path):
                     track_paths.append(path)
 
         if not track_paths:
@@ -326,7 +326,7 @@ class HomeMixin:
         for record in self.get_recent_plays():
             path = record.get("path")
             ts = record.get("ts")
-            if not path or ts is None or not os.path.exists(path):
+            if not path or ts is None or not self._path_exists(path):
                 continue
             if time.localtime(ts).tm_hour not in hours:
                 continue
@@ -354,7 +354,7 @@ class HomeMixin:
         for record in self.get_recent_plays():
             path = record.get("path")
             ts = record.get("ts")
-            if not path or ts is None or not os.path.exists(path):
+            if not path or ts is None or not self._path_exists(path):
                 continue
             if time.localtime(ts).tm_wday not in (5, 6):
                 continue
@@ -424,9 +424,29 @@ class HomeMixin:
         # raw original) is already cached per-album from the scan, so
         # this just re-decodes at the right size - no disk I/O needed.
         home_cover_size = round(COVER_SIZE * (HOME_CARD_SIZE.width() / CARD_SIZE.width()))
+        # Each cover is drawn once and reused - Home refreshes often (every
+        # logged play while it's open) and decoding ~50 covers each time
+        # was most of its cost. Keyed by the cover data object itself, so a
+        # changed cover is redrawn.
+        cache = getattr(self, "_home_pixmap_cache", None)
+        if cache is None:
+            cache = self._home_pixmap_cache = {}
+        playlist_id = meta.get("playlist_id")
+        if playlist_id:
+            record = self.user_playlists.get(playlist_id) or {}
+            source = record.get("cover_bytes") or playlist_id
+            cached = cache.get(("playlist", playlist_id))
+            if cached is None or cached[0] is not source:
+                cached = (source, self._playlist_cover_pixmap(playlist_id, record, size=home_cover_size))
+                cache[("playlist", playlist_id)] = cached
+            return cached[1]
         cover_bytes = meta.get("cover_bytes")
         if cover_bytes:
-            return self.cover_bytes_to_pixmap(cover_bytes, size=home_cover_size)
+            cached = cache.get(("cover", id(cover_bytes)))
+            if cached is None or cached[0] is not cover_bytes:
+                cached = (cover_bytes, self.cover_bytes_to_pixmap(cover_bytes, size=home_cover_size))
+                cache[("cover", id(cover_bytes))] = cached
+            return cached[1]
         # Generated mix covers (Replay Mix etc.) have no real cover_bytes -
         # regenerated at the right size for the same reason real covers
         # are above, rather than upscaling the small one built for

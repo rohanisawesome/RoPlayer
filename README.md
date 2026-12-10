@@ -19,7 +19,7 @@ Auto-generated, YouTube Music-style shelves built entirely from your own local l
 
 ### Library
 
-Recursively scans a folder of local audio files — `.mp3`, `.flac`, `.m4a`, `.mp4`, `.ogg`, `.oga`, `.wav`, `.wma`, `.aac` — grouping tracks into albums by folder and tag metadata, with cover art and metadata pulled straight from your files via Mutagen. Pin favorite albums to keep them anchored at the front of the grid regardless of sort order, and use the search bar (3+ characters) for instant filtering across your whole collection. New, removed or edited files are picked up automatically when the app starts.
+Recursively scans a folder of local audio files — `.mp3`, `.flac`, `.m4a`, `.mp4`, `.ogg`, `.oga`, `.wav`, `.wma`, `.aac` — grouping tracks into albums by folder and tag metadata, with cover art and metadata pulled straight from your files via Mutagen. Pin favorite albums to keep them anchored at the front of the grid regardless of sort order, and use the search bar (3+ characters) for instant filtering across your whole collection. New, removed or edited files are picked up automatically when the app starts. Sort the Library by artist, album title, year, recently added or most played. Songs are ordered by disc and track number, compilations group by album artist, and a `cover.jpg` in the folder is used when a song has no embedded art.
 
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/fdaed95e-41ad-414e-a0ba-49ebc7b6db7c" />
 

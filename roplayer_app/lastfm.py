@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 import webbrowser
 import urllib.error
 import urllib.parse
@@ -58,6 +59,10 @@ class LastfmWorker(QThread):
         # get saved and resent later instead of being thrown away.
         self.retryable = False
         self.response: dict = {}  # the parsed JSON reply, once it succeeds
+        self.error_code = None  # Last.fm's error number on failure (9 = login no longer valid)
+        self.accepted = 0  # for scrobbles: how many Last.fm actually kept
+        self.ignored = 0   # ...and how many it quietly dropped (too old, bad tags, ...)
+        self.ignored_codes: list = []  # per scrobble sent, in order: "0" = kept, "5" = daily limit, ...
 
     def run(self):
         settings = QSettings(ORG_NAME, APP_NAME)
@@ -104,7 +109,8 @@ class LastfmWorker(QThread):
 
                 if "error" in resp_data:
                     error_msg = resp_data.get("message", "API Error")
-                    self.retryable = resp_data.get("error") in self.RETRYABLE_ERROR_CODES
+                    self.error_code = resp_data.get("error")
+                    self.retryable = self.error_code in self.RETRYABLE_ERROR_CODES
                     print(f"[Last.fm Error] {action_name} failed: {error_msg}")
                     self.task_finished.emit(False, error_msg)
                 else:
@@ -122,6 +128,13 @@ class LastfmWorker(QThread):
                             self.task_finished.emit(True, sk)
                         else:
                             self.task_finished.emit(False, "Failed to parse session key.")
+                    elif action_name == "scrobble" and self._scrobbles_ignored(resp_data):
+                        # A "successful" reply can still drop scrobbles
+                        # (e.g. older than 14 days, or bad artist/track).
+                        self.response = resp_data
+                        reason = self._ignored_reason(resp_data)
+                        print(f"[Last.fm Error] {self.ignored} scrobble(s) ignored: {reason}")
+                        self.task_finished.emit(False, f"Last.fm ignored {self.ignored} scrobble(s): {reason}")
                     else:
                         print(f"[Last.fm Log] Successfully executed API call: {action_name}")
                         self.response = resp_data
@@ -132,6 +145,7 @@ class LastfmWorker(QThread):
                 error_body = json.loads(e.read().decode("utf-8"))
                 error_msg = error_body.get("message", f"HTTP {e.code}: {e.reason}")
                 error_code = error_body.get("error", "?")
+                self.error_code = error_code if isinstance(error_code, int) else None
                 self.retryable = e.code >= 500 or error_code in self.RETRYABLE_ERROR_CODES
                 print(f"[Last.fm Error] {action_name} failed (code {error_code}): {error_msg}")
             except Exception:
@@ -144,6 +158,42 @@ class LastfmWorker(QThread):
             print(f"[Last.fm Exception] Network error during {action_name}: {str(e)}")
             self.task_finished.emit(False, str(e))
 
+    def _scrobbles_ignored(self, resp_data: dict) -> bool:
+        attr = (resp_data.get("scrobbles") or {}).get("@attr") or {}
+        try:
+            self.accepted = int(attr.get("accepted", 0))
+            self.ignored = int(attr.get("ignored", 0))
+        except (TypeError, ValueError):
+            return False
+        items = (resp_data.get("scrobbles") or {}).get("scrobble") or []
+        if isinstance(items, dict):
+            items = [items]
+        self.ignored_codes = [
+            str(((item.get("ignoredMessage") or {}) if isinstance(item, dict) else {}).get("code", "0"))
+            for item in items
+        ]
+        return self.ignored > 0
+
+    @property
+    def hit_daily_limit(self) -> bool:
+        # Ignored code 5 = Last.fm's daily scrobble limit: fine to send again tomorrow.
+        return "5" in self.ignored_codes
+
+    @staticmethod
+    def _ignored_reason(resp_data: dict) -> str:
+        items = (resp_data.get("scrobbles") or {}).get("scrobble") or []
+        if isinstance(items, dict):
+            items = [items]
+        for item in items:
+            message = (item.get("ignoredMessage") or {}) if isinstance(item, dict) else {}
+            if str(message.get("code", "0")) != "0":
+                return message.get("#text") or {
+                    "1": "artist was ignored", "2": "track was ignored",
+                    "3": "timestamp too old", "4": "timestamp too new",
+                    "5": "daily scrobble limit reached",
+                }.get(str(message.get("code")), "rejected by Last.fm")
+        return "rejected by Last.fm"
+
 # --------------------------------------------------------------------------
 # Artist photo lookup for Artist view - a real photo reads much better on
 # an artist tile than reusing one of their album covers (which is what
@@ -154,6 +204,7 @@ class LastfmWorker(QThread):
 # --------------------------------------------------------------------------
 class ArtistImageFetcher(QThread):
     image_fetched = pyqtSignal(str, bytes)  # artist name, raw image bytes
+    image_missing = pyqtSignal(str)  # artist name - Deezer has no matching photo (not a network error)
 
     def __init__(self, artist_names: list):
         super().__init__()
@@ -169,13 +220,45 @@ class ArtistImageFetcher(QThread):
         # once.
         self._stop_requested = True
 
+    # Not real artists - searching for these only finds random people.
+    SKIP_NAMES = {"unknown artist", "various artists", "various", "va"}
+
     def run(self):
         for name in self.artist_names:
             if self._stop_requested:
                 return
+            if name.strip().lower() in self.SKIP_NAMES:
+                continue
+            self._last_was_miss = False
             image_bytes = self._fetch_one(name)
             if image_bytes and not self._stop_requested:
                 self.image_fetched.emit(name, image_bytes)
+            elif self._last_was_miss and not self._stop_requested:
+                self.image_missing.emit(name)
+            time.sleep(0.2)  # Deezer allows ~50 requests / 5s; stay well under it
+
+    @staticmethod
+    def _normalize_name(name: str) -> str:
+        # "The Weeknd" ~ "weeknd", "Beyoncé" ~ "beyonce", "Simon & Garfunkel" ~ "simon and garfunkel"
+        text = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii").lower()
+        text = text.replace("&", " and ")
+        text = re.sub(r"[^a-z0-9 ]+", " ", text)
+        words = text.split()
+        if words and words[0] == "the":
+            words = words[1:]
+        return " ".join(words)
+
+    def _deezer_get(self, url: str):
+        for attempt in range(2):
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=6) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            error = data.get("error") if isinstance(data, dict) else None
+            if error and attempt == 0 and (error.get("code") == 4 or "quota" in str(error.get("message", "")).lower()):
+                time.sleep(5)  # rate-limited - wait and try once more
+                continue
+            return data
+        return {}
 
     def _fetch_one(self, name: str):
         try:
@@ -189,15 +272,23 @@ class ArtistImageFetcher(QThread):
             # have actually heard of") is far more reliable than trusting
             # whichever one the search put first.
             search_url = f"https://api.deezer.com/search/artist?q={query}&limit=10"
-            req = urllib.request.Request(search_url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=6) as response:
-                data = json.loads(response.read().decode("utf-8"))
+            data = self._deezer_get(search_url)
             results = data.get("data") or []
             if not results:
+                self._last_was_miss = True
                 return None
 
-            exact_matches = [r for r in results if r.get("name", "").strip().lower() == name.strip().lower()]
-            candidates = exact_matches or results
+            # Only an artist whose name actually matches - picking "the
+            # closest one with the most fans" put famous, unrelated people's
+            # photos on lesser-known artists. No match = keep the avatar.
+            wanted = self._normalize_name(name)
+            if wanted:
+                candidates = [r for r in results if self._normalize_name(r.get("name", "")) == wanted]
+            else:  # all symbols (e.g. "¥$") - compare as-is
+                candidates = [r for r in results if r.get("name", "").strip().casefold() == name.strip().casefold()]
+            if not candidates:
+                self._last_was_miss = True
+                return None
             best = max(candidates, key=lambda r: r.get("nb_fan", 0) or 0)
 
             # "big" (500x500), not "medium" (250x250) - this same cached
@@ -205,8 +296,9 @@ class ArtistImageFetcher(QThread):
             # not just the small grid tile, so it needs more resolution
             # headroom before scaling starts looking soft.
             picture_url = best.get("picture_big") or best.get("picture_medium") or best.get("picture")
-            if not picture_url:
-                return None
+            if not picture_url or "/artist//" in picture_url:
+                self._last_was_miss = True
+                return None  # Deezer's blank placeholder (artist has no photo)
             img_req = urllib.request.Request(picture_url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(img_req, timeout=6) as response:
                 return response.read()
@@ -617,6 +709,12 @@ class LastfmMixin:
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.status_label.setText("Last.fm session connected and verified successfully!")
             self.status_label.setVisible(True)
+        if self.settings.value("lfm_sk", None):
+            self.settings.remove("lfm_session_expired")
+            # (Re)logged in: send anything that waited for it, and bring the heart back.
+            QTimer.singleShot(1000, self._flush_pending_scrobbles)
+            if getattr(self, "_love_track", None):
+                self._update_love_button(*self._love_track)
 
     def open_settings_dialog(self):
         dialog = SettingsDialog(getattr(self, "_app_icon_pixmap", None), self)
@@ -665,7 +763,7 @@ class LastfmMixin:
         np_worker.task_finished.connect(
             # Sent on every song - never worth a pop-up, success or not
             # (a failed one is usually just being offline).
-            lambda success, msg: self.log_lastfm_response(
+            lambda success, msg, w=np_worker: self._check_lastfm_session(w) or self.log_lastfm_response(
                 "Last.fm: Now Playing registered!" if success else f"Last.fm NP Error: {msg}",
                 show=False,
             )
@@ -677,6 +775,12 @@ class LastfmMixin:
         """Submit a completed listen to Last.fm as a scrobble. Call this once, after playback finishes."""
         creds = self._get_lastfm_credentials()
         if creds is None:
+            # Login stopped working (see _check_lastfm_session): keep it for
+            # after you log back in, as the message promised.
+            if (self.settings.value("lfm_session_expired", "false") == "true"
+                    and self.settings.value("lfm_scrobble_enabled", "true") == "true"):
+                ts = started_at if started_at else int(time.time())
+                self._add_pending_scrobble({"artist": artist, "track": track, "album": album or "", "timestamp": int(ts)})
             return
         api_key, sk, secret = creds
 
@@ -709,13 +813,35 @@ class LastfmMixin:
         self.lfm_async_threads.append(scrobble_worker)
         scrobble_worker.start()
 
+    def _check_lastfm_session(self, worker) -> bool:
+        # Error 9 = the saved login no longer works (e.g. RoPlayer's access
+        # was removed on last.fm). Stop using it and ask to log in again;
+        # scrobbles stay saved and are sent after logging back in.
+        if getattr(worker, "error_code", None) != 9:
+            return False
+        current_sk = str(self.settings.value("lfm_sk", "") or "")
+        sent_sk = (getattr(worker, "initial_params", None) or {}).get("sk")
+        if current_sk and sent_sk and sent_sk != current_sk:
+            return True  # a late reply about an old login - you've logged in again since
+        if current_sk:
+            self.settings.remove("lfm_sk")
+            self.settings.remove("lfm_user")
+            self.settings.setValue("lfm_session_expired", "true")  # keep queuing scrobbles meanwhile
+            self.love_btn.setVisible(False)
+            self.show_toast("Your Last.fm login stopped working \u2014 log in again from "
+                            "Options \u203a Last.fm Login Setup. Scrobbles are kept until then.", 8000)
+        return True
+
     def _on_scrobble_finished(self, success: bool, msg: str, worker, entry: dict):
         getattr(self, "_inflight_scrobbles", {}).pop(id(worker), None)
+        if self._check_lastfm_session(worker):
+            self._add_pending_scrobble(entry)
+            return
         if success:
             self.log_lastfm_response("Last.fm: Track scrobbled successfully!", show=False)
             # We're evidently online again - send anything that failed earlier.
             self._flush_pending_scrobbles()
-        elif worker.retryable:
+        elif worker.retryable or worker.hit_daily_limit:
             self._add_pending_scrobble(entry)
             self.log_lastfm_response(f"Last.fm unavailable - scrobble saved, will retry ({msg})")
         else:
@@ -809,16 +935,23 @@ class LastfmMixin:
 
         def _done(success, msg, w=worker, sent=batch):
             self._scrobble_flush_in_flight = False
+            if self._check_lastfm_session(w):
+                return  # keep them all queued for after logging back in
             if success or not w.retryable:
                 # Sent - or rejected for good (bad data), in which case
                 # retrying would just block everything queued behind it.
-                remaining = [s for s in self._load_pending_scrobbles() if s not in sent]
+                # Ones refused only for the daily limit stay for tomorrow.
+                keep = [s for s, code in zip(sent, w.ignored_codes) if code == "5"]
+                remaining = [s for s in self._load_pending_scrobbles() if s not in sent or s in keep]
                 self._save_pending_scrobbles(remaining)
                 if success:
                     self.log_lastfm_response(f"Last.fm: sent {len(sent)} saved scrobble(s)")
+                elif w.ignored:
+                    self.log_lastfm_response(f"Last.fm: sent {w.accepted} saved scrobble(s); {msg}")
                 else:
                     self.log_lastfm_response(f"Last.fm rejected saved scrobbles: {msg}")
-                if success and remaining:
+                # Carry on with the next batch - unless the daily limit is hit.
+                if (success or w.ignored) and remaining and not w.hit_daily_limit:
                     QTimer.singleShot(2000, self._flush_pending_scrobbles)
 
         worker.task_finished.connect(_done)
@@ -904,7 +1037,10 @@ class LastfmMixin:
         worker = LastfmWorker("love", {"method": "track.love" if love else "track.unlove",
                                        "artist": artist, "track": title, "api_key": api_key, "sk": sk})
 
-        def _done(success, msg, t=track, was_love=love):
+        def _done(success, msg, t=track, was_love=love, w=worker):
+            if self._check_lastfm_session(w):
+                self._set_love_button_state(not was_love)
+                return
             if success:
                 self.log_lastfm_response(f"Last.fm: {'loved' if was_love else 'unloved'} {t[1]}", show=False)
             else:

@@ -240,6 +240,10 @@ class PlaybackMixin:
             return
         self.settings.setValue("resume_album_key", self.active_playing_album_key)
         self.settings.setValue("resume_track_row", self.current_track_index)
+        # The song itself too: a rescan can re-order an album (disc/track
+        # numbers), and then the row alone would point at another song.
+        if 0 <= self.current_track_index < len(self.active_playing_tracks):
+            self.settings.setValue("resume_track_path", self.active_playing_tracks[self.current_track_index])
         self.settings.setValue("resume_position_ms", self.player.position())
         # Playlists, mixes and queued songs aren't folders the scanner can
         # rebuild, so remember the exact song list being played too.
@@ -304,6 +308,11 @@ class PlaybackMixin:
                 return nothing
         elif album_key in self.album_tracks:
             tracks = self.album_tracks[album_key]
+        elif self.track_to_album_key.get(self.settings.value("resume_track_path", "")):
+            # The album's key changed since (see _migrate_pinned_albums) -
+            # find it again through the saved song.
+            album_key = self.track_to_album_key[self.settings.value("resume_track_path", "")]
+            tracks = self.album_tracks[album_key]
         else:
             return nothing
 
@@ -313,6 +322,9 @@ class PlaybackMixin:
         except (TypeError, ValueError):
             return nothing
 
+        saved_path = self.settings.value("resume_track_path", "")
+        if saved_path and saved_path in tracks and (not (0 <= row < len(tracks)) or tracks[row] != saved_path):
+            row = tracks.index(saved_path)
         if not (0 <= row < len(tracks)) or not os.path.exists(tracks[row]):
             return nothing
 
