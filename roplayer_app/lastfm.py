@@ -1,0 +1,762 @@
+"""Last.fm: API worker threads, the login dialog, and scrobbling."""
+import hashlib
+import html
+import json
+import os
+import re
+import time
+import webbrowser
+import urllib.error
+import urllib.parse
+import urllib.request
+from PyQt6.QtCore import (
+    QSettings,
+    QThread,
+    QTimer,
+    Qt,
+    pyqtSignal,
+)
+from PyQt6.QtGui import QFont
+from PyQt6.QtWidgets import (
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+)
+from roplayer_app.common import (
+    APP_NAME,
+    LASTFM_API_KEY,
+    LASTFM_API_SECRET,
+    ORG_NAME,
+    USER_AGENT,
+    app_data_dir,
+    read_track_tags,
+    write_json_atomic,
+)
+from roplayer_app.settings_dialog import SettingsDialog
+
+
+# --------------------------------------------------------------------------
+# Background Worker Engines (Scanner & Last.FM)
+# --------------------------------------------------------------------------
+class LastfmWorker(QThread):
+    status_msg = pyqtSignal(str)
+    task_finished = pyqtSignal(bool, str)
+    # 9 = invalid session key (fixed by logging in again), 11 = service
+    # offline, 16 = temporary error, 29 = rate limit exceeded.
+    RETRYABLE_ERROR_CODES = (9, 11, 16, 29)
+
+    def __init__(self, method_type, params):
+        super().__init__()
+        self.method_type = method_type  # "scrobble", "nowplaying", etc.
+        self.initial_params = params if isinstance(params, dict) else {}
+        # Set when a failure is temporary (offline, timeout, Last.fm down,
+        # rate-limited, expired session) - scrobbles that fail this way
+        # get saved and resent later instead of being thrown away.
+        self.retryable = False
+
+    def run(self):
+        settings = QSettings(ORG_NAME, APP_NAME)
+        api_key = LASTFM_API_KEY
+        api_secret = LASTFM_API_SECRET
+        saved_sk = settings.value("lfm_sk", "").strip()
+
+        if not api_key or not api_secret:
+            self.task_finished.emit(False, "Missing Last.fm API Key or Secret in source configuration.")
+            return
+
+        params = self.initial_params.copy()
+        params["api_key"] = api_key
+        params["format"] = "json"
+
+        # --- Map the API method to a friendly action name for logging/dispatch ---
+        method = params.get("method", "")
+        action_map = {
+            "auth.getToken": "get_token",
+            "auth.getSession": "get_session",
+            "track.updateNowPlaying": "now_playing",
+            "track.scrobble": "scrobble",
+        }
+        action_name = action_map.get(method, self.method_type)
+
+        # Only calls that act on behalf of an already-authorized user need a session key.
+        # get_token / get_session are part of establishing that session in the first place.
+        if action_name in ("now_playing", "scrobble") and "sk" not in params and saved_sk:
+            params["sk"] = saved_sk
+
+        # Generate API signature protocols: sort, concatenate, append secret.
+        # CRITICAL: Exclude 'format' and 'callback' from the signature calculation!
+        sig_params = {k: v for k, v in params.items() if k not in ["format", "callback"]}
+        sig_str = "".join(f"{k}{sig_params[k]}" for k in sorted(sig_params.keys())) + api_secret
+        params["api_sig"] = hashlib.md5(sig_str.encode("utf-8")).hexdigest()
+
+        try:
+            data = urllib.parse.urlencode(params).encode("utf-8")
+            req = urllib.request.Request("https://ws.audioscrobbler.com/2.0/", data=data)
+            req.add_header("User-Agent", USER_AGENT)
+
+            with urllib.request.urlopen(req, timeout=6) as response:
+                resp_data = json.loads(response.read().decode("utf-8"))
+
+                if "error" in resp_data:
+                    error_msg = resp_data.get("message", "API Error")
+                    self.retryable = resp_data.get("error") in self.RETRYABLE_ERROR_CODES
+                    print(f"[Last.fm Error] {action_name} failed: {error_msg}")
+                    self.task_finished.emit(False, error_msg)
+                else:
+                    if action_name == "get_token":
+                        token = resp_data.get("token", "")
+                        if token:
+                            print("[Last.fm Log] Request token obtained.")
+                            self.task_finished.emit(True, token)
+                        else:
+                            self.task_finished.emit(False, "Failed to obtain a request token.")
+                    elif action_name in ("auth", "get_session"):
+                        sk = resp_data.get("session", {}).get("key", "")
+                        if sk:
+                            print("[Last.fm Log] Session key received and verified successfully!")
+                            self.task_finished.emit(True, sk)
+                        else:
+                            self.task_finished.emit(False, "Failed to parse session key.")
+                    else:
+                        print(f"[Last.fm Log] Successfully executed API call: {action_name}")
+                        self.task_finished.emit(True, action_name)
+
+        except urllib.error.HTTPError as e:
+            try:
+                error_body = json.loads(e.read().decode("utf-8"))
+                error_msg = error_body.get("message", f"HTTP {e.code}: {e.reason}")
+                error_code = error_body.get("error", "?")
+                self.retryable = e.code >= 500 or error_code in self.RETRYABLE_ERROR_CODES
+                print(f"[Last.fm Error] {action_name} failed (code {error_code}): {error_msg}")
+            except Exception:
+                error_msg = f"HTTP {e.code}: {e.reason}"
+                self.retryable = e.code >= 500
+                print(f"[Last.fm Error] {action_name} failed: {error_msg}")
+            self.task_finished.emit(False, error_msg)
+        except Exception as e:
+            self.retryable = True  # no connection, DNS failure, timeout...
+            print(f"[Last.fm Exception] Network error during {action_name}: {str(e)}")
+            self.task_finished.emit(False, str(e))
+
+# --------------------------------------------------------------------------
+# Artist photo lookup for Artist view - a real photo reads much better on
+# an artist tile than reusing one of their album covers (which is what
+# every other "grabber" in this file, e.g. the cover-art extraction above,
+# is already keyed off). Uses Deezer's public search API, which needs no
+# API key/auth for this - same spirit as the Last.fm identity notice near
+# LASTFM_API_KEY above, just a different, key-less service.
+# --------------------------------------------------------------------------
+class ArtistImageFetcher(QThread):
+    image_fetched = pyqtSignal(str, bytes)  # artist name, raw image bytes
+
+    def __init__(self, artist_names: list):
+        super().__init__()
+        self.artist_names = artist_names
+        self._stop_requested = False
+
+    def stop(self):
+        # Best-effort - an in-flight urlopen() for the current artist
+        # still runs to completion (nothing clean to interrupt it with),
+        # but every artist still queued behind it is skipped. Used when
+        # the library changes again before a previous run has finished,
+        # so two overlapping fetch runs can't both be writing/emitting at
+        # once.
+        self._stop_requested = True
+
+    def run(self):
+        for name in self.artist_names:
+            if self._stop_requested:
+                return
+            image_bytes = self._fetch_one(name)
+            if image_bytes and not self._stop_requested:
+                self.image_fetched.emit(name, image_bytes)
+
+    def _fetch_one(self, name: str):
+        try:
+            query = urllib.parse.quote(name)
+            # limit=10, not 1 - Deezer's search ranking isn't always the
+            # correct artist first (this is what was showing up as
+            # completely wrong photos for some artists - a same-named or
+            # loosely-matched entry outranking the actual one). Asking for
+            # several candidates and picking the best match ourselves
+            # (exact name match, then most fans - i.e. "the one people
+            # have actually heard of") is far more reliable than trusting
+            # whichever one the search put first.
+            search_url = f"https://api.deezer.com/search/artist?q={query}&limit=10"
+            req = urllib.request.Request(search_url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=6) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            results = data.get("data") or []
+            if not results:
+                return None
+
+            exact_matches = [r for r in results if r.get("name", "").strip().lower() == name.strip().lower()]
+            candidates = exact_matches or results
+            best = max(candidates, key=lambda r: r.get("nb_fan", 0) or 0)
+
+            # "big" (500x500), not "medium" (250x250) - this same cached
+            # photo now also backs the larger artist-detail panel photo,
+            # not just the small grid tile, so it needs more resolution
+            # headroom before scaling starts looking soft.
+            picture_url = best.get("picture_big") or best.get("picture_medium") or best.get("picture")
+            if not picture_url:
+                return None
+            img_req = urllib.request.Request(picture_url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(img_req, timeout=6) as response:
+                return response.read()
+        except Exception:
+            # Non-fatal by design - worst case this one artist just keeps
+            # showing its generated initial-avatar placeholder, same
+            # tolerance _log_play/_save_library_cache use for their own
+            # best-effort I/O.
+            return None
+
+
+# --------------------------------------------------------------------------
+# Artist bio + public listener/scrobble stats, and (optionally) top tracks
+# by global scrobble count, for the Artist detail panel - both Last.fm
+# artist.getinfo and artist.gettoptracks are plain read-only calls. Unlike
+# LastfmWorker above (which handles the *authenticated* scrobbling
+# endpoints - session key, request signing, all of it), this only ever
+# needs the same api_key already used for scrobbling and nothing else, so
+# it doesn't share that machinery.
+# --------------------------------------------------------------------------
+class ArtistInfoFetcher(QThread):
+    info_fetched = pyqtSignal(str, str, str, str)  # artist name, bio text, listeners, playcount
+    top_tracks_fetched = pyqtSignal(str, list)  # artist name, [{"title": str, "playcount": str}, ...]
+    top_albums_fetched = pyqtSignal(str, list)  # artist name, [album name, ...] ranked by Last.fm listeners, most first
+
+    def __init__(self, artist_name: str, fetch_top_tracks: bool = False, fetch_top_albums: bool = False):
+        super().__init__()
+        self.artist_name = artist_name
+        self.fetch_top_tracks = fetch_top_tracks
+        self.fetch_top_albums = fetch_top_albums
+
+    def run(self):
+        try:
+            query = urllib.parse.quote(self.artist_name)
+            url = (
+                "https://ws.audioscrobbler.com/2.0/"
+                f"?method=artist.getinfo&artist={query}&api_key={LASTFM_API_KEY}"
+                "&format=json&autocorrect=1"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=6) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            artist_data = data.get("artist")
+            if artist_data:
+                stats = artist_data.get("stats", {}) or {}
+                listeners = stats.get("listeners", "") or ""
+                playcount = stats.get("playcount", "") or ""
+                bio_html = (artist_data.get("bio", {}) or {}).get("summary", "") or ""
+                bio_text = self._clean_bio(bio_html)
+                self.info_fetched.emit(self.artist_name, bio_text, listeners, playcount)
+        except Exception:
+            # Non-fatal - the detail panel just keeps showing no bio/stats
+            # for this artist, same tolerance ArtistImageFetcher._fetch_one
+            # uses above for a missing/unreachable photo.
+            pass
+
+        if self.fetch_top_tracks:
+            try:
+                query = urllib.parse.quote(self.artist_name)
+                url = (
+                    "https://ws.audioscrobbler.com/2.0/"
+                    f"?method=artist.gettoptracks&artist={query}&api_key={LASTFM_API_KEY}"
+                    "&format=json&autocorrect=1&limit=15"
+                )
+                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(req, timeout=6) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+                raw_tracks = ((data.get("toptracks", {}) or {}).get("track", [])) or []
+                tracks = [
+                    {"title": t.get("name", ""), "playcount": t.get("playcount", "") or ""}
+                    for t in raw_tracks if t.get("name")
+                ]
+                if tracks:
+                    self.top_tracks_fetched.emit(self.artist_name, tracks)
+            except Exception:
+                # Non-fatal, same as above - Top Songs just stays empty/stale
+                # for this artist rather than the whole fetch failing.
+                pass
+
+        if self.fetch_top_albums:
+            try:
+                # Last.fm doesn't offer a genuinely time-windowed ("this
+                # week") version of this for a single artist - chart.*
+                # is global-only across every artist, and
+                # artist.getTopAlbums itself has never supported a date
+                # range, only an all-time ranking. This is the closest
+                # real "what fans actually listen to most" signal that's
+                # actually available without needing a paid/OAuth-gated
+                # API (e.g. Spotify) - the community's all-time favorite
+                # by scrobble count, not a fabricated "this week" claim
+                # from data that was never week-scoped to begin with.
+                # Several candidates, not just #1 - Last.fm's top result
+                # for an artist is sometimes a "Greatest Hits"/"Best Of"
+                # compilation that isn't actually in someone's own
+                # library, so the caller tries each in rank order against
+                # what's actually owned locally (see
+                # _resolve_fan_favorite_album_key).
+                query = urllib.parse.quote(self.artist_name)
+                url = (
+                    "https://ws.audioscrobbler.com/2.0/"
+                    f"?method=artist.gettopalbums&artist={query}&api_key={LASTFM_API_KEY}"
+                    "&format=json&autocorrect=1&limit=10"
+                )
+                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(req, timeout=6) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+                raw_albums = ((data.get("topalbums", {}) or {}).get("album", [])) or []
+                album_names = [a.get("name", "") for a in raw_albums if a.get("name")]
+                if album_names:
+                    self.top_albums_fetched.emit(self.artist_name, album_names)
+            except Exception:
+                # Non-fatal, same as above - the flame badge just stays
+                # off for this artist rather than the whole fetch failing.
+                pass
+
+    @staticmethod
+    def _clean_bio(bio_html: str) -> str:
+        # Last.fm's summary field is HTML, and always ends with a
+        # "<a href=...>Read more on Last.fm</a>" sentence - strip that and
+        # every other tag rather than showing raw markup in a QLabel.
+        text = re.sub(r"<a[^>]*>.*?</a>", "", bio_html, flags=re.DOTALL)
+        text = re.sub(r"<[^>]+>", "", text)
+        return html.unescape(text).strip()
+
+
+# Last.FM Connection Management Dialog UI
+# --------------------------------------------------------------------------
+class LastfmLoginDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Configure Last.fm Scrobbler")
+        self.setFixedSize(380, 260)
+        self.settings = QSettings(ORG_NAME, APP_NAME)
+
+        # Frameless dark design styling override
+        self.setStyleSheet("""
+            QDialog { background-color: #1e222b; border: 1px solid rgba(255,255,255,0.1); }
+            QLabel { color: #FFFFFF; font-weight: 600; font-size: 11px; }
+            QLabel#hint { color: #AAAAAA; font-weight: 400; font-size: 10px; }
+            QPushButton { background-color: rgba(255,255,255,0.1); color: white; border-radius: 6px; padding: 8px; }
+            QPushButton:hover { background-color: rgba(255,255,255,0.2); }
+            QPushButton:disabled { color: rgba(255,255,255,0.4); }
+            QCheckBox { color: #FFFFFF; font-size: 11px; }
+        """)
+
+        layout = QVBoxLayout(self)
+
+        # --- Dynamic Status Row ---
+        status_row = QHBoxLayout()
+        status_title = QLabel("Status:", self)
+        self.status_lbl = QLabel(self)
+        self.status_lbl.setFont(QFont("Arial", 10, QFont.Weight.Bold))
+        self.status_lbl.setWordWrap(True)
+        status_row.addWidget(status_title)
+        status_row.addWidget(self.status_lbl, 1)
+        layout.addLayout(status_row)
+
+        hint = QLabel(
+            "Click Connect, authorize this app on Last.fm in your browser, "
+            "then come back and click Continue.", self
+        )
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        # --- Browser-auth flow buttons ---
+        self.connect_btn = QPushButton("Connect with Last.fm", self)
+        self.connect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.connect_btn.clicked.connect(self.start_authorization)
+        layout.addWidget(self.connect_btn)
+
+        self.confirm_btn = QPushButton("I've Authorized \u2014 Continue", self)
+        self.confirm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.confirm_btn.setStyleSheet("background-color: #2ECC71; color: white;")
+        self.confirm_btn.clicked.connect(self.confirm_authorization)
+        self.confirm_btn.setVisible(False)
+        layout.addWidget(self.confirm_btn)
+
+        layout.addStretch()
+
+        # --- Dynamic Interactive Checkbox & Logout Layout controls ---
+        self.toggle_cb = QCheckBox("Enable Scrobbling", self)
+        self.toggle_cb.stateChanged.connect(self.handle_toggle_changed)
+        layout.addWidget(self.toggle_cb)
+
+        self.logout_btn = QPushButton("Logout from Last.fm", self)
+        self.logout_btn.setStyleSheet("background-color: #c0392b; color: white; padding: 5px;")
+        self.logout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.logout_btn.clicked.connect(self.process_logout)
+        layout.addWidget(self.logout_btn)
+
+        # Build button matrix manually to control exactly when the window hides
+        self.button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        self.button_box.rejected.connect(self.reject)
+        close_button = self.button_box.button(QDialogButtonBox.StandardButton.Close)
+        close_button.clicked.connect(self.reject)
+        layout.addWidget(self.button_box)
+
+        self.worker = None
+        self.pending_token = None
+        self._auth_in_progress = False
+
+        # Populate initial UI constraints safely
+        self.refresh_ui_state()
+
+    def refresh_ui_state(self):
+        """Updates color indicators and active states safely without breaking the layout context."""
+        session_key = self.settings.value("lfm_sk", None)
+
+        if not session_key:
+            self.status_lbl.setText("Not connected")
+            self.status_lbl.setStyleSheet("color: #888888; font-weight: bold;")
+            self.connect_btn.setVisible(True)
+            self.connect_btn.setEnabled(True)
+            self.confirm_btn.setVisible(False)
+            self.toggle_cb.setEnabled(False)
+            self.logout_btn.setEnabled(False)
+        else:
+            self.connect_btn.setVisible(False)
+            self.confirm_btn.setVisible(False)
+            self.toggle_cb.setEnabled(True)
+            self.logout_btn.setEnabled(True)
+
+            is_enabled = self.settings.value("lfm_scrobble_enabled", "true") == "true"
+
+            self.toggle_cb.blockSignals(True)
+            self.toggle_cb.setChecked(is_enabled)
+            self.toggle_cb.blockSignals(False)
+
+            if is_enabled:
+                self.status_lbl.setText("Scrobbling enabled")
+                self.status_lbl.setStyleSheet("color: #2ECC71; font-weight: bold;")
+            else:
+                self.status_lbl.setText("Scrobbling disabled")
+                self.status_lbl.setStyleSheet("color: #E74C3C; font-weight: bold;")
+
+    def handle_toggle_changed(self, state):
+        try:
+            is_checked = self.toggle_cb.isChecked()
+            self.settings.setValue("lfm_scrobble_enabled", "true" if is_checked else "false")
+            QTimer.singleShot(0, self.refresh_ui_state)
+        except Exception as e:
+            print(f"Error handling toggle: {e}")
+
+    def process_logout(self):
+        self.settings.remove("lfm_sk")
+        self.pending_token = None
+        QTimer.singleShot(0, self.refresh_ui_state)
+
+    def start_authorization(self):
+        """Step 1: fetch a request token, then send the user to Last.fm to authorize it."""
+        self.status_lbl.setText("Requesting authorization link...")
+        self.status_lbl.setStyleSheet("color: #FFFFFF; font-weight: bold;")
+        self.connect_btn.setEnabled(False)
+        self._auth_in_progress = True
+
+        params = {"method": "auth.getToken"}
+        self.worker = LastfmWorker("get_token", params)
+        self.worker.task_finished.connect(self.on_token_received)
+        self.worker.finished.connect(self.worker.deleteLater)
+        self.worker.start()
+
+    def on_token_received(self, success, response_data):
+        self._auth_in_progress = False
+        self.connect_btn.setEnabled(True)
+
+        if success:
+            self.pending_token = str(response_data).strip()
+            auth_url = f"https://www.last.fm/api/auth/?api_key={LASTFM_API_KEY}&token={self.pending_token}"
+            webbrowser.open(auth_url)
+
+            self.status_lbl.setText("Authorize in your browser, then click Continue")
+            self.status_lbl.setStyleSheet("color: #FFFFFF; font-weight: bold;")
+            self.connect_btn.setVisible(False)
+            self.confirm_btn.setVisible(True)
+            self.confirm_btn.setEnabled(True)
+        else:
+            self.status_lbl.setText(f"Error: {response_data}")
+            self.status_lbl.setStyleSheet("color: #E74C3C; font-weight: bold;")
+
+    def confirm_authorization(self):
+        """Step 2: once the user has clicked Allow on Last.fm, trade the token for a session key."""
+        if not self.pending_token:
+            self.status_lbl.setText("No pending authorization \u2014 click Connect again")
+            self.status_lbl.setStyleSheet("color: #E74C3C; font-weight: bold;")
+            return
+
+        self.status_lbl.setText("Verifying authorization...")
+        self.status_lbl.setStyleSheet("color: #FFFFFF; font-weight: bold;")
+        self.confirm_btn.setEnabled(False)
+        self._auth_in_progress = True
+
+        params = {"method": "auth.getSession", "token": self.pending_token}
+        self.worker = LastfmWorker("get_session", params)
+        self.worker.task_finished.connect(self.on_lastfm_finished)
+        self.worker.finished.connect(self.worker.deleteLater)
+        self.worker.start()
+
+    def on_lastfm_finished(self, success, response_data):
+        """Slot that catches the custom task_finished signal from LastfmWorker."""
+        self._auth_in_progress = False
+        self.confirm_btn.setEnabled(True)
+
+        if success:
+            # Save the raw session token safely
+            session_key = str(response_data).strip()
+            self.settings.setValue("lfm_sk", session_key)
+            self.settings.setValue("lfm_scrobble_enabled", "true")
+            self.pending_token = None
+
+            self.refresh_ui_state()
+
+            # Dismiss the dialog only now that the token is committed
+            self.accept()
+        else:
+            # Display any server exceptions or bad inputs directly into UI
+            self.status_lbl.setText(
+                f"Error: {response_data}. Make sure you clicked Allow Access, then try Continue again."
+            )
+            self.status_lbl.setStyleSheet("color: #E74C3C; font-weight: bold;")
+
+    def closeEvent(self, event):
+        if self._auth_in_progress:
+            event.ignore()
+        else:
+            super().closeEvent(event)
+
+    def reject(self):
+        if self._auth_in_progress:
+            return
+        super().reject()
+
+
+class LastfmMixin:
+    # Part of AdaptiveMusicPlayer (see main_window.py) - split out by
+    # feature. `self` is always the main window.
+
+
+# ------------------------------------------------------------- Last.FM Scrobble Operations --
+    def open_lastfm_configuration(self):
+        dialog = LastfmLoginDialog(self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.status_label.setText("Last.fm session connected and verified successfully!")
+            self.status_label.setVisible(True)
+
+    def open_settings_dialog(self):
+        dialog = SettingsDialog(getattr(self, "_app_icon_pixmap", None), self)
+        dialog.exec()
+        # The flame-badge toggle (Settings > Preferences) may have
+        # changed while this was open - if an artist's currently being
+        # viewed, reflect that immediately rather than waiting for the
+        # next time the artist view happens to refresh on its own.
+        # _apply_fan_favorite_badge already handles both directions (show
+        # it if there's cached data and the toggle's on, or clear every
+        # badge if it's off) from the exact same call.
+        if self.artist_filter_name:
+            cached_info = self._load_cached_artist_info(self.artist_filter_name)
+            candidates = cached_info.get("top_album_candidates", []) if cached_info else []
+            self._apply_fan_favorite_badge(self.artist_filter_name, candidates)
+
+    def _get_lastfm_credentials(self):
+        """Shared credential/settings check used by both now-playing and scrobble calls."""
+        api_key = LASTFM_API_KEY
+        secret = LASTFM_API_SECRET
+        sk = str(self.settings.value("lfm_sk", "")).strip()
+        scrobble_enabled = self.settings.value("lfm_scrobble_enabled", "true") == "true"
+
+        if not api_key or not secret or not sk or not scrobble_enabled:
+            return None
+        return api_key, sk, secret
+
+    def send_now_playing_update(self, artist: str, track: str, album: str):
+        """Tell Last.fm a track has started playing. Does NOT count as a scrobble."""
+        creds = self._get_lastfm_credentials()
+        if creds is None:
+            return
+        api_key, sk, secret = creds
+
+        np_params = {
+            "method": "track.updateNowPlaying",
+            "artist": artist,
+            "track": track,
+            "api_key": api_key,
+            "sk": sk
+        }
+        if album:
+            np_params["album"] = album
+
+        np_worker = LastfmWorker("nowplaying", np_params)
+        np_worker.task_finished.connect(
+            lambda success, msg: self.log_lastfm_response(
+                "Last.fm: Now Playing registered!" if success else f"Last.fm NP Error: {msg}"
+            )
+        )
+        self.lfm_async_threads.append(np_worker)
+        np_worker.start()
+
+    def submit_scrobble(self, artist: str, track: str, album: str, started_at: int = None):
+        """Submit a completed listen to Last.fm as a scrobble. Call this once, after playback finishes."""
+        creds = self._get_lastfm_credentials()
+        if creds is None:
+            return
+        api_key, sk, secret = creds
+
+        # Per Last.fm spec, 'timestamp' should be when the track STARTED playing (UTC unix time),
+        # not when the scrobble is submitted. Fall back to "now" if a start time wasn't tracked.
+        ts = started_at if started_at else int(time.time())
+
+        scrobble_params = {
+            "method": "track.scrobble",
+            "artist": artist,
+            "track": track,
+            "timestamp": str(ts),
+            "api_key": api_key,
+            "sk": sk
+        }
+        if album:
+            scrobble_params["album"] = album
+
+        entry = {"artist": artist, "track": track, "album": album or "", "timestamp": int(ts)}
+        scrobble_worker = LastfmWorker("scrobble", scrobble_params)
+        # Remembered until the answer comes back, so quitting (or being
+        # offline and quitting before the request times out) saves it to
+        # the pending queue instead of losing it - see closeEvent.
+        if not hasattr(self, "_inflight_scrobbles"):
+            self._inflight_scrobbles = {}
+        self._inflight_scrobbles[id(scrobble_worker)] = entry
+        scrobble_worker.task_finished.connect(
+            lambda success, msg, w=scrobble_worker, e=entry: self._on_scrobble_finished(success, msg, w, e)
+        )
+        self.lfm_async_threads.append(scrobble_worker)
+        scrobble_worker.start()
+
+    def _on_scrobble_finished(self, success: bool, msg: str, worker, entry: dict):
+        getattr(self, "_inflight_scrobbles", {}).pop(id(worker), None)
+        if success:
+            self.log_lastfm_response("Last.fm: Track scrobbled successfully!")
+            # We're evidently online again - send anything that failed earlier.
+            self._flush_pending_scrobbles()
+        elif worker.retryable:
+            self._add_pending_scrobble(entry)
+            self.log_lastfm_response(f"Last.fm unavailable - scrobble saved, will retry ({msg})")
+        else:
+            self.log_lastfm_response(f"Last.fm Scrobble Error: {msg}")
+
+    def _maybe_scrobble(self):
+        # Last.fm's own rule: a track counts once it's been listened to
+        # for half its length or 4 minutes, whichever comes first, and
+        # tracks of 30 seconds or less never count. Checked on every
+        # position tick against genuinely listened time (same counter
+        # _maybe_log_play uses), so seeking ahead doesn't cheat it, and
+        # skipping near the end or quitting mid-song still scrobbles.
+        if self.current_scrobbled or not self.is_playing:
+            return
+        if not (0 <= self.current_track_index < len(self.active_playing_tracks)):
+            return
+        duration_ms = self.player.duration()
+        if duration_ms <= 30000:
+            return
+        if self._current_track_elapsed_listened_ms < min(240000, duration_ms / 2):
+            return
+
+        self.current_scrobbled = True
+        path = self.active_playing_tracks[self.current_track_index]
+        artist, album, _, _ = read_track_tags(path)
+        meta = self.album_display_meta.get(self.active_playing_album_key)
+        final_artist = artist if artist != "Unknown Artist" else (meta.get("artist", "Unknown Artist") if meta else "Unknown Artist")
+        final_album = album if album else (meta.get("title", "") if meta else "")
+        if final_artist == "Unknown Artist":
+            return
+        # Same title "Now Playing" uses - the real title tag, falling back
+        # to the filename only for untagged files. Using the filename here
+        # was scrobbling e.g. "05 - Justin Bieber - Love Yourself.mp3" as
+        # "Justin Bieber - Love Yourself".
+        started_at = getattr(self, "current_track_start_ts", None) or int(
+            time.time() - self._current_track_elapsed_listened_ms / 1000)
+        self.submit_scrobble(final_artist, self.get_track_title(path), final_album, started_at)
+
+    # --- Offline scrobble queue ---------------------------------------------
+    # Last.fm accepts scrobbles up to 14 days old, so ones that fail for a
+    # temporary reason are kept on disk and resent in batches later.
+    PENDING_SCROBBLE_MAX_AGE_S = 14 * 24 * 3600
+
+    def _pending_scrobbles_path(self) -> str:
+        data_dir = app_data_dir()
+        return os.path.join(data_dir, "pending_scrobbles.json")
+
+    def _load_pending_scrobbles(self) -> list:
+        try:
+            with open(self._pending_scrobbles_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        cutoff = time.time() - self.PENDING_SCROBBLE_MAX_AGE_S
+        return [s for s in data if isinstance(s, dict) and s.get("timestamp", 0) > cutoff]
+
+    def _save_pending_scrobbles(self, pending: list):
+        try:
+            write_json_atomic(self._pending_scrobbles_path(), pending)
+        except OSError:
+            pass
+
+    def _add_pending_scrobble(self, entry: dict):
+        pending = self._load_pending_scrobbles()
+        if entry not in pending:
+            pending.append(entry)
+        self._save_pending_scrobbles(pending)
+
+    def _flush_pending_scrobbles(self):
+        if getattr(self, "_scrobble_flush_in_flight", False):
+            return
+        creds = self._get_lastfm_credentials()
+        if creds is None:
+            return
+        pending = self._load_pending_scrobbles()
+        if not pending:
+            return
+        api_key, sk, secret = creds
+        batch = pending[:50]  # Last.fm's per-request limit
+        params = {"method": "track.scrobble", "api_key": api_key, "sk": sk}
+        for i, s in enumerate(batch):
+            params[f"artist[{i}]"] = s["artist"]
+            params[f"track[{i}]"] = s["track"]
+            params[f"timestamp[{i}]"] = str(s["timestamp"])
+            if s.get("album"):
+                params[f"album[{i}]"] = s["album"]
+
+        worker = LastfmWorker("scrobble", params)
+
+        def _done(success, msg, w=worker, sent=batch):
+            self._scrobble_flush_in_flight = False
+            if success or not w.retryable:
+                # Sent - or rejected for good (bad data), in which case
+                # retrying would just block everything queued behind it.
+                remaining = [s for s in self._load_pending_scrobbles() if s not in sent]
+                self._save_pending_scrobbles(remaining)
+                if success:
+                    self.log_lastfm_response(f"Last.fm: sent {len(sent)} saved scrobble(s)")
+                else:
+                    self.log_lastfm_response(f"Last.fm rejected saved scrobbles: {msg}")
+                if success and remaining:
+                    QTimer.singleShot(2000, self._flush_pending_scrobbles)
+
+        worker.task_finished.connect(_done)
+        self._scrobble_flush_in_flight = True
+        self.lfm_async_threads.append(worker)
+        worker.start()
+
+    def log_lastfm_response(self, msg: str):
+        self.status_label.setText(msg)
+        self.status_label.setVisible(True)
+        # Garbage collect finished worker thread instances to keep memory consumption low
+        self.lfm_async_threads = [t for t in self.lfm_async_threads if t.isRunning()]

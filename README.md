@@ -133,6 +133,29 @@ Launch RoPlayer and point it at your music folder to build your library. From th
 - Cached artist images, bios, and stats live in `~/.cache/RoPlayer` (or `~/.local/share/RoPlayer` depending on your desktop's XDG config).
 - Last.fm session keys are stored locally per-user and are never included in this repository.
 
+## Project layout
+
+`player.py` just starts the app; the code lives in `roplayer_app/`, one file per area:
+
+| File | What's in it |
+| --- | --- |
+| `main_window.py` | The main window: builds the UI and ties everything together |
+| `playback.py` | Playing tracks, next/previous, shuffle/repeat, timeline, volume, sleep timer |
+| `queue.py` | The play queue (Up Next) |
+| `library.py` | Scanning your music folder and the library cache |
+| `home.py` | Home shelves and smart mixes |
+| `playlists.py` | Your playlists and the playlist page |
+| `artists.py` | Artists tab and artist pages |
+| `lyrics.py` | The lyrics view |
+| `history.py` | Play history, listening time and stats |
+| `lastfm.py` | Last.fm login, scrobbling and artist info |
+| `cast.py` | Chromecast casting |
+| `mpris.py` | Media keys / desktop "now playing" (MPRIS2) |
+| `theme.py` | Colors from cover art and image helpers |
+| `settings_dialog.py` | The Settings window |
+| `widgets.py`, `cards.py` | Custom widgets, album cards and track rows |
+| `common.py` | Shared constants and helper functions |
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
