@@ -128,7 +128,7 @@ ARTIST_STATS_MAX_AGE_SECONDS = 1 * 86400
 ARTIST_BIO_MAX_AGE_SECONDS = 90 * 86400
 ORG_NAME = "RoPlayer"
 APP_NAME = "RoPlayer"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.3"
 APP_REPO_URL = "https://github.com/rohanisawesome/RoPlayer"
 
 # --------------------------------------------------------------------------
@@ -287,6 +287,82 @@ def normalize_track_title(title: str) -> str:
         return ""
     stripped = re.sub(r"\(.*?\)|\[.*?\]", "", title.lower())
     return _TRACK_TITLE_NORMALIZE_RE.sub("", stripped)
+
+def write_json_atomic(path: str, data) -> None:
+    # Write to a temp file, flush it to disk, then swap it in - a crash or
+    # power cut mid-save leaves the old file intact instead of a half-written
+    # one. Raises OSError like a plain open() would.
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+_LRC_TIME_TAG = re.compile(r"\[(\d+):(\d{1,2})(?:[.:](\d{1,3}))?\]")
+_LRC_META_TAG = re.compile(r"^\[([a-zA-Z]+):(.*)\]$")
+
+
+def parse_lrc(text: str):
+    """Parse .lrc/.txt lyrics. Returns (lines, synced): lines is a list of
+    (timestamp_ms, text) sorted by time; synced is False when the file has no
+    timestamps at all (plain lyrics - shown static, nothing highlighted)."""
+    offset_ms = 0
+    stamped, plain = [], []
+    last_ts = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        meta = _LRC_META_TAG.match(line)
+        if meta and not _LRC_TIME_TAG.match(line):
+            # Header tags like [ar:Artist] [ti:Title] [offset:+250] - not lyrics.
+            if meta.group(1).lower() == "offset":
+                try:
+                    offset_ms = int(meta.group(2).strip())
+                except ValueError:
+                    pass
+            continue
+        times = []
+        pos = 0
+        while True:
+            # A line can carry several timestamps: [00:12.00][01:30.00]chorus
+            m = _LRC_TIME_TAG.match(line, pos)
+            if not m:
+                break
+            minutes, seconds, frac = m.groups()
+            # The fraction is a decimal: .5 = 500ms, .50 = 500ms, .500 = 500ms
+            frac_ms = int(frac.ljust(3, "0")) if frac else 0
+            times.append(int(minutes) * 60000 + int(seconds) * 1000 + frac_ms)
+            pos = m.end()
+        lyric = line[pos:].strip()
+        plain.append(lyric)
+        if times:
+            for ts in times:
+                stamped.append((ts, lyric))
+            last_ts = max(times)
+        elif stamped:
+            # Untimed line inside a synced file - keep it with the line before.
+            stamped.append((last_ts, lyric))
+    if stamped:
+        # Positive [offset:] means the lyrics should show up sooner.
+        lines = sorted(((max(0, ts - offset_ms), t) for ts, t in stamped), key=lambda x: x[0])
+        return lines, True
+    return [(0, t) for t in plain if t], False
+
+
+def read_text_file_any_encoding(path: str) -> str:
+    # Lyrics files from the internet are often not UTF-8 (Windows-1252 etc.).
+    with open(path, "rb") as f:
+        data = f.read()
+    for enc in ("utf-8-sig", "cp1252"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("latin-1")
+
 
 def format_time(ms: int) -> str:
     seconds = int((ms / 1000) % 60)
@@ -3965,7 +4041,7 @@ class AdaptiveMusicPlayer(QMainWindow):
     chromecast_connect_failed = pyqtSignal(str)
     chromecast_media_status = pyqtSignal(str)
     chromecast_app_changed = pyqtSignal(str, str)  # app_id, display name of what's running on the speaker
-    chromecast_load_failed = pyqtSignal(str, bool, str)  # path that failed to load, already retried?, reason
+    chromecast_load_failed = pyqtSignal(str, bool, str, str)  # path that failed to load, already retried?, reason, URL of that load
     chromecast_seek_failed = pyqtSignal(str, int)  # path, position_ms - fall back to a full reload there
     chromecast_player_state = pyqtSignal(str, str, str, float)  # player_state, idle_reason, content_id, current_time (s)
     chromecast_volume_changed = pyqtSignal(float)  # speaker volume 0.0-1.0, however it was changed
@@ -4364,7 +4440,8 @@ class AdaptiveMusicPlayer(QMainWindow):
         # closed, so opening it doesn't need to scroll up from scratch.
         self._parsed_lyric_lines: list[tuple[int, str]] = []
         self._lyrics_have_real_data = False
-        
+        self._lyrics_synced = False
+
         # Smooth Lyric Animation handle
         self.lyric_scroll_anim = None
         self.lyric_item_anims = {}  # lyric line index -> QVariantAnimation, for the bold/fade highlight transition
@@ -6580,7 +6657,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         )
         fetcher.top_tracks_fetched.connect(self._on_artist_top_tracks_fetched)
         fetcher.top_albums_fetched.connect(self._on_artist_top_albums_fetched)
-        fetcher.finished.connect(self._on_artist_info_fetch_finished)
+        fetcher.finished.connect(lambda f=fetcher: self._on_artist_info_fetch_finished(f))
         self._artist_info_fetcher = fetcher
         fetcher.start()
 
@@ -6622,8 +6699,13 @@ class AdaptiveMusicPlayer(QMainWindow):
         if self.artist_filter_name == artist_name:
             self._apply_fan_favorite_badge(artist_name, album_names)
 
-    def _on_artist_info_fetch_finished(self):
-        self._artist_info_fetcher = None
+    def _on_artist_info_fetch_finished(self, fetcher=None):
+        # Only forget the fetcher if it's the *current* one - an older,
+        # superseded fetcher finishing must not drop the reference to the
+        # newer one that's still running (Qt aborts the whole app when a
+        # running QThread gets garbage collected).
+        if fetcher is None or fetcher is self._artist_info_fetcher:
+            self._artist_info_fetcher = None
 
     def _resolve_fan_favorite_album_key(self, artist_name: str, candidate_names: list) -> Optional[str]:
         # Last.fm's top-albums ranking (candidate_names, highest-listened
@@ -6942,7 +7024,7 @@ class AdaptiveMusicPlayer(QMainWindow):
             return
         fetcher = ArtistImageFetcher(names_needing_fetch)
         fetcher.image_fetched.connect(self._on_artist_image_fetched)
-        fetcher.finished.connect(self._on_artist_image_fetch_finished)
+        fetcher.finished.connect(lambda f=fetcher: self._on_artist_image_fetch_finished(f))
         self._artist_image_fetcher = fetcher
         fetcher.start()
 
@@ -6967,8 +7049,10 @@ class AdaptiveMusicPlayer(QMainWindow):
             self.artist_detail_photo.setPixmap(detail_pixmap)
             self._apply_artist_banner_backdrop(detail_pixmap)
 
-    def _on_artist_image_fetch_finished(self):
-        self._artist_image_fetcher = None
+    def _on_artist_image_fetch_finished(self, fetcher=None):
+        # Same rule as _on_artist_info_fetch_finished.
+        if fetcher is None or fetcher is self._artist_image_fetcher:
+            self._artist_image_fetcher = None
 
     def _build_album_panel(self) -> QWidget:
         left_widget = QWidget()
@@ -9725,7 +9809,11 @@ class AdaptiveMusicPlayer(QMainWindow):
         # Reset the repeat lockout state for this play instance, then update Now Playing status
         self.current_scrobbled = False
         self._play_logged_for_current_track = False
-        self.current_track_start_ts = int(time.time())
+        # Last.fm wants the time playback actually *started* - for the
+        # paused resume-load at launch that's whenever Play gets pressed
+        # (toggle_play fills it in then), not when the app opened.
+        self.current_track_start_ts = int(time.time()) if autoplay else None
+        self._pending_now_playing = None
         # Elapsed-listening-time tracking (_accumulate_listening_time)
         # starts fresh for every new track - carrying over the previous
         # track's last-known position would otherwise compute one huge
@@ -9746,8 +9834,12 @@ class AdaptiveMusicPlayer(QMainWindow):
 
         # Don't ping Last.fm as "now playing" for a resumed-but-not-yet-
         # actually-playing track - nothing is actually playing yet.
-        if autoplay and session_key and final_artist != "Unknown Artist":
-            self.send_now_playing_update(final_artist, track_title, final_album)
+        if session_key and final_artist != "Unknown Artist":
+            if autoplay:
+                self.send_now_playing_update(final_artist, track_title, final_album)
+            else:
+                # Sent by toggle_play once this resumed track really starts.
+                self._pending_now_playing = (final_artist, track_title, final_album)
 
         self.refresh_views_if_active()
         if resume_position_ms <= 0:
@@ -9907,6 +9999,14 @@ class AdaptiveMusicPlayer(QMainWindow):
                 self._stop_at_end_of_context()
 
     def _stop_at_end_of_context(self):
+        # Also reached when a missing file is picked while another song is
+        # still playing - actually silence it (and the speaker), don't just
+        # flip the button, or the old song carries on uncounted.
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        if (self.is_playing and self.chromecast_device and self.cast_media_controller
+                and self._cast_loaded_path is not None and not self._suppress_cast_commands):
+            self._send_cast_media_command({"type": "PAUSE"})
         self.play_btn.set_playing(False)
         self.is_playing = False
         self._refresh_playlist_detail_play_button()
@@ -10412,6 +10512,12 @@ class AdaptiveMusicPlayer(QMainWindow):
 
         entry = {"artist": artist, "track": track, "album": album or "", "timestamp": int(ts)}
         scrobble_worker = LastfmWorker("scrobble", scrobble_params, secret)
+        # Remembered until the answer comes back, so quitting (or being
+        # offline and quitting before the request times out) saves it to
+        # the pending queue instead of losing it - see closeEvent.
+        if not hasattr(self, "_inflight_scrobbles"):
+            self._inflight_scrobbles = {}
+        self._inflight_scrobbles[id(scrobble_worker)] = entry
         scrobble_worker.task_finished.connect(
             lambda success, msg, w=scrobble_worker, e=entry: self._on_scrobble_finished(success, msg, w, e)
         )
@@ -10419,6 +10525,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         scrobble_worker.start()
 
     def _on_scrobble_finished(self, success: bool, msg: str, worker, entry: dict):
+        getattr(self, "_inflight_scrobbles", {}).pop(id(worker), None)
         if success:
             self.log_lastfm_response("Last.fm: Track scrobbled successfully!")
             # We're evidently online again - send anything that failed earlier.
@@ -10458,8 +10565,9 @@ class AdaptiveMusicPlayer(QMainWindow):
         # to the filename only for untagged files. Using the filename here
         # was scrobbling e.g. "05 - Justin Bieber - Love Yourself.mp3" as
         # "Justin Bieber - Love Yourself".
-        self.submit_scrobble(final_artist, self.get_track_title(path), final_album,
-                             getattr(self, "current_track_start_ts", None))
+        started_at = getattr(self, "current_track_start_ts", None) or int(
+            time.time() - self._current_track_elapsed_listened_ms / 1000)
+        self.submit_scrobble(final_artist, self.get_track_title(path), final_album, started_at)
 
     # --- Offline scrobble queue ---------------------------------------------
     # Last.fm accepts scrobbles up to 14 days old, so ones that fail for a
@@ -10486,11 +10594,7 @@ class AdaptiveMusicPlayer(QMainWindow):
 
     def _save_pending_scrobbles(self, pending: list):
         try:
-            path = self._pending_scrobbles_path()
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(pending, f)
-            os.replace(tmp, path)
+            write_json_atomic(self._pending_scrobbles_path(), pending)
         except OSError:
             pass
 
@@ -10585,12 +10689,19 @@ class AdaptiveMusicPlayer(QMainWindow):
             with open(self._listening_time_path(), "r", encoding="utf-8") as f:
                 data = json.load(f)
             loaded = {k: int(v) for k, v in data.items() if isinstance(v, (int, float)) and v > 0}
-        except (OSError, json.JSONDecodeError, ValueError, TypeError):
-            # Missing file (first-ever launch) or corrupt data - either
-            # way, starting from an empty ledger is the only sane
-            # fallback; there's no "partially valid" version of this to
-            # salvage.
+        except FileNotFoundError:
+            loaded = {}  # first-ever launch
+        except (OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError):
+            # Corrupt file (e.g. from a crash before saves were atomic).
+            # Start empty, but set the bad file aside rather than letting
+            # the next save overwrite it, so it can still be recovered.
             loaded = {}
+            path = self._listening_time_path()
+            try:
+                os.replace(path, f"{path}.corrupt-{int(time.time())}")
+                print(f"[Listening time] {path} was unreadable - moved it aside")  # Debug
+            except OSError:
+                pass
 
         # One-time migration, gated on its own settings flag rather than
         # "does listening_time.json exist" - that file can legitimately
@@ -10624,8 +10735,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         for path, count in counts.items():
             existing[path] = self._track_duration_ms(path) * count
         try:
-            with open(self._listening_time_path(), "w", encoding="utf-8") as f:
-                json.dump(existing, f)
+            write_json_atomic(self._listening_time_path(), existing)
         except OSError:
             # Non-fatal - worst case this one-time backfill just doesn't
             # persist and quietly retries on the next launch instead.
@@ -10636,8 +10746,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         if not self._listening_time_dirty:
             return
         try:
-            with open(self._listening_time_path(), "w", encoding="utf-8") as f:
-                json.dump(self.track_listening_ms, f)
+            write_json_atomic(self._listening_time_path(), self.track_listening_ms)
             self._listening_time_dirty = False
         except OSError:
             # Non-fatal, same tolerance every other cache write in this
@@ -11183,7 +11292,8 @@ class AdaptiveMusicPlayer(QMainWindow):
             # in flight in its status updates) isn't copied back onto the
             # slider - see _handle_chromecast_volume_changed.
             self._cast_last_volume_set_ts = time.monotonic()
-            cast.set_volume(self.volume_slider.value() / 100.0)
+            level = self.volume_slider.value() / 100.0
+            self._run_cast_call("set_volume on connect", lambda: cast.set_volume(level))
         except Exception as e:
             print(f"[Chromecast] set_volume() on connect raised: {e}")  # Debug
 
@@ -11249,6 +11359,31 @@ class AdaptiveMusicPlayer(QMainWindow):
         if now - self._cast_last_command_ts < 2.0 or now - self._cast_load_started < 3.0:
             return
         speaker_position_ms = int(current_time_s * 1000)
+
+        # Our own seek may still be on its way: it's debounced 250ms before
+        # being sent, and the speaker can take a few seconds to buffer at
+        # the new spot. Its old position isn't a "seek on the speaker"
+        # during that window - following it would snap RoPlayer back.
+        our_seek_in_flight = (self._chromecast_seek_debounce_timer.isActive()
+                              or now - getattr(self, "_cast_last_seek_ts", 0.0) < 6.0)
+        if (state in ("PLAYING", "PAUSED") and self.player.duration() > 0
+                and not our_seek_in_flight):
+            # Seeked on the speaker - "Hey Google, restart the song / play
+            # from 1 minute / skip 10 seconds / rewind 10 seconds", or the
+            # Home app's seek bar. RoPlayer's muted copy normally runs
+            # ahead of the speaker by the measured cast delay; a gap much
+            # bigger than that means the speaker jumped.
+            # While paused there's no fixed lead: pausing from RoPlayer
+            # leaves the speaker up to one cast delay behind, pausing from
+            # the speaker lines them up - so allow for either.
+            cast_delay_ms = int(self.chromecast_lyric_delay_ms)
+            delay_ms = cast_delay_ms if self.is_playing else 0
+            tolerance_ms = 3500 if self.is_playing else 3500 + cast_delay_ms
+            expected_ms = self.player.position() - delay_ms
+            if abs(speaker_position_ms - expected_ms) > tolerance_ms:
+                print(f"[Chromecast] Seeked on the speaker to {format_time(speaker_position_ms)} - following")  # Debug
+                self.player.setPosition(max(0, speaker_position_ms + delay_ms))
+                self._mpris_notify_seeked()
 
         if state == "PAUSED" and self.is_playing:
             print("[Chromecast] Paused on the speaker - pausing RoPlayer")  # Debug
@@ -11423,10 +11558,30 @@ class AdaptiveMusicPlayer(QMainWindow):
             finally:
                 self._suppress_cast_commands = False
 
-    def _handle_chromecast_load_failed(self, path: str, was_retry: bool, reason: str):
+    def _handle_chromecast_load_failed(self, path: str, was_retry: bool, reason: str, url: str = ""):
         print(f"[Chromecast] Load failed ({'retry' if was_retry else 'first try'}): {reason}")  # Debug
-        if not self.chromecast_device or path != self._cast_loaded_path:
-            return  # disconnected, or a newer track has been cast since
+        # Compared by URL, not path: every load gets a fresh URL, so a late
+        # failure from an older load of the *same* song (repeat-one, a
+        # re-cast after a failed seek, pressing Play again) can't kill the
+        # newer one.
+        if not self.chromecast_device or url != self._cast_loaded_url:
+            return  # disconnected, or a newer load has been sent since
+        # A queue load also reports failures for its *other* songs (e.g. the
+        # next one failing to preload) - give the speaker a moment, and only
+        # treat it as a real failure if our current song isn't playing.
+        QTimer.singleShot(1500, lambda p=path, r=was_retry, u=url: self._confirm_chromecast_load_failed(p, r, u))
+
+    def _speaker_is_playing_current(self) -> bool:
+        status = getattr(self.cast_media_controller, "status", None) if self.cast_media_controller else None
+        return bool(status and status.content_id == self._cast_loaded_url
+                    and status.player_state in ("PLAYING", "BUFFERING", "PAUSED"))
+
+    def _confirm_chromecast_load_failed(self, path: str, was_retry: bool, url: str = ""):
+        if not self.chromecast_device or url != self._cast_loaded_url:
+            return
+        if self._speaker_is_playing_current():
+            print("[Chromecast] Current song is playing fine - ignoring that failure")  # Debug
+            return
         if was_retry:
             self._cast_loaded_path = None  # so Play tries again from scratch
             self.status_label.setText("The speaker wouldn't start the song - press play to try again")
@@ -11437,10 +11592,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         # first so the speaker going briefly idle from quit_app() isn't
         # mistaken for something else taking it over.
         self._cast_load_started = time.monotonic()
-        try:
-            self.chromecast_device.quit_app()
-        except Exception as e:
-            print(f"[Chromecast] quit_app() raised: {e}")  # Debug
+        self._run_cast_call("quit_app", self.chromecast_device.quit_app)
         QTimer.singleShot(2000, lambda: self.chromecast_device and self.cast_current_track(
             self.player.position(), is_retry=True))
 
@@ -11464,12 +11616,34 @@ class AdaptiveMusicPlayer(QMainWindow):
         self.status_label.setText(f"{who} took over the speaker - press play to cast to it again")
         self.status_label.setVisible(True)
 
+    def _run_cast_call(self, label: str, fn):
+        # pychromecast's stop()/set_volume()/quit_app()/disconnect() all
+        # wait for the speaker to answer (up to 10s if it's dropped off
+        # Wi-Fi). Run them on a throwaway thread so the window never
+        # freezes. Only print here - no Qt widgets off the GUI thread.
+        def _run():
+            try:
+                fn()
+            except Exception as e:
+                print(f"[Chromecast] {label} raised: {e}")  # Debug
+        threading.Thread(target=_run, name=f"cast-{label}", daemon=True).start()
+
     def disconnect_chromecast(self):
         if self.chromecast_device:
-            try:
-                self.cast_media_controller.stop()
-            except Exception:
-                pass
+            device, mc = self.chromecast_device, self.cast_media_controller
+
+            def _stop_and_close():
+                try:
+                    if mc:
+                        mc.stop(timeout=3)
+                except Exception:
+                    pass
+                # Close the socket too, or the old connection's thread and
+                # listeners keep running (and keep sending stale events)
+                # after a reconnect.
+                device.disconnect(timeout=3)
+
+            self._run_cast_call("disconnect", _stop_and_close)
             self.chromecast_device = None
             self.cast_media_controller = None
             self.audio_output.setMuted(False)
@@ -11740,7 +11914,12 @@ class AdaptiveMusicPlayer(QMainWindow):
         #    a song on either side is what lets "Hey Google, next/previous
         #    song" work at all, and lets the speaker move on to the next
         #    one by itself without a gap.
-        self._cast_served_files = {}
+        #    Songs from recent queues stay servable for a while: the speaker
+        #    can still be fetching from the previous queue (e.g. preloading
+        #    its next song) for a moment after we replace it, and dropping
+        #    them straight away made those requests fail ("not found").
+        for old_token in list(self._cast_served_files)[:-30]:
+            del self._cast_served_files[old_token]
         self._cast_url_paths = {}
         items, urls = [], []
         prev_path = self._peek_previous_path()
@@ -11757,14 +11936,14 @@ class AdaptiveMusicPlayer(QMainWindow):
         self._cast_queue_urls = urls
         print(f"[Chromecast] Casting URL: {url}")  # Debug - try curl'ing this from another device
 
-        def _on_load_result(ok, response, p=path, r=is_retry):
+        def _on_load_result(ok, response, p=path, r=is_retry, u=url):
             # Runs on pychromecast's thread. pychromecast otherwise drops
             # failures silently - e.g. a stuck app on the speaker refusing
             # to make way for our receiver, leaving us "connected" with
             # nothing playing.
             kind = (response or {}).get("type") if isinstance(response, dict) else None
             if not ok or kind in ("LOAD_FAILED", "LOAD_CANCELLED", "INVALID_REQUEST"):
-                self.chromecast_load_failed.emit(p, r, str(response)[:300])
+                self.chromecast_load_failed.emit(p, r, str(response)[:300], u)
 
         try:
             self._cast_loaded_path = path
@@ -11825,19 +12004,6 @@ class AdaptiveMusicPlayer(QMainWindow):
             self.open_showcase_view()
 
     # ------------------------------------------------------------ Lyrics view --
-    def parse_lrc_timestamp(self, timestamp_str: str) -> int:
-        try:
-            parts = timestamp_str.split(":")
-            minutes = int(parts[0])
-            seconds_parts = parts[1].split(".")
-            seconds = int(seconds_parts[0])
-            ms = int(seconds_parts[1]) * 10 if len(seconds_parts) > 1 else 0
-            if len(seconds_parts) > 1 and len(seconds_parts[1]) == 3:
-                ms = int(seconds_parts[1])
-            return (minutes * 60 * 1000) + (seconds * 1000) + ms
-        except Exception:
-            return 0
-
     def _load_lyrics_for_track(self, track_path: Optional[str]):
         # Parses the .lrc/.txt for whatever's about to play, unconditionally
         # on every track change - not just when the lyrics view happens to
@@ -11848,6 +12014,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         self.lyric_timestamps = []
         self._parsed_lyric_lines = []
         self._lyrics_have_real_data = False
+        self._lyrics_synced = False
         self.last_active_lyric_index = -1
         self.last_scrolled_lyric_index = -1
 
@@ -11859,29 +12026,14 @@ class AdaptiveMusicPlayer(QMainWindow):
 
             if target_file:
                 try:
-                    with open(target_file, "r", encoding="utf-8") as f:
-                        lines = f.readlines()
-
-                    parsed_lines = []
-                    for line in lines:
-                        cleaned = line.strip()
-                        if cleaned:
-                            match = re.match(r"\[(\d+:\d+(?:[\.:]\d+)?)\]", cleaned)
-                            if match:
-                                ts_ms = self.parse_lrc_timestamp(match.group(1))
-                                lyric_text = re.sub(r"\[\d+:\d+(?:[\.:]\d+)?\]", "", cleaned).strip()
-                                parsed_lines.append((ts_ms, lyric_text))
-                            else:
-                                parsed_lines.append((0, cleaned))
-
-                    parsed_lines.sort(key=lambda x: x[0])
-
+                    parsed_lines, synced = parse_lrc(read_text_file_any_encoding(target_file))
                     if parsed_lines:
                         self._parsed_lyric_lines = [(ts, text if text else "...") for ts, text in parsed_lines]
                         self.lyric_timestamps = [ts for ts, _ in self._parsed_lyric_lines]
                         self._lyrics_have_real_data = True
-                except Exception:
-                    pass
+                        self._lyrics_synced = synced
+                except OSError as e:
+                    print(f"[Lyrics] Couldn't read {target_file}: {e}")  # Debug
 
         if not self._lyrics_have_real_data:
             fallback_lines = ["", "", "Lyrics not available", "...", "Enjoy the music!"]
@@ -12024,9 +12176,14 @@ class AdaptiveMusicPlayer(QMainWindow):
             wrapped_text = self._wrap_lyric_line_text(text, lyric_max_width)
             item = QListWidgetItem(wrapped_text)
             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if self._lyrics_have_real_data:
+            if self._lyrics_have_real_data and self._lyrics_synced:
                 item.setFont(QFont(UI_FONT_FAMILIES, 16, QFont.Weight.Medium))
                 item.setForeground(QColor(255, 255, 255, 80))
+            elif self._lyrics_have_real_data:
+                # Untimed lyrics: nothing gets highlighted, so show every
+                # line readable rather than dimmed.
+                item.setFont(QFont(UI_FONT_FAMILIES, 16, QFont.Weight.Medium))
+                item.setForeground(QColor(255, 255, 255, 220))
             else:
                 item.setFont(QFont(UI_FONT_FAMILIES, 16, QFont.Weight.Bold))
                 item.setForeground(QColor(255, 255, 255, 255))
@@ -12141,7 +12298,9 @@ class AdaptiveMusicPlayer(QMainWindow):
         return local_position_ms
 
     def sync_lyrics_scroll(self, position: int):
-        if not self.lyric_timestamps:
+        # Plain (untimed) lyrics just sit there to be read/scrolled -
+        # there's no "current line" to highlight or follow.
+        if not self.lyric_timestamps or not self._lyrics_synced:
             return
 
         # The line that's actually being sung right now (or -1 if we're still before the first line).
@@ -12309,6 +12468,12 @@ class AdaptiveMusicPlayer(QMainWindow):
             self.player.play()
             self.play_btn.set_playing(True)
             self._mpris_notify({"PlaybackStatus": "Playing"})
+            if getattr(self, "current_track_start_ts", None) is None and self.current_track_index != -1:
+                self.current_track_start_ts = int(time.time())
+            pending_np = getattr(self, "_pending_now_playing", None)
+            if pending_np:
+                self._pending_now_playing = None
+                self.send_now_playing_update(*pending_np)
             if HAS_DBUS_PYTHON:
                 self._mpris_position_timer.start()
             if hasattr(self, "scrobble_timer") and self.scrobble_timer is not None:
@@ -12575,6 +12740,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         if path is None:
             self.cast_current_track(start_position_ms=position_ms)
             return
+        self._cast_last_seek_ts = time.monotonic()
         self._send_cast_media_command(
             {
                 "type": "SEEK",
@@ -12692,10 +12858,22 @@ class AdaptiveMusicPlayer(QMainWindow):
         # device itself (0.0-1.0), not the media controller.
         if self.chromecast_device and not self._suppress_cast_volume:
             self._cast_last_volume_set_ts = time.monotonic()
-            try:
-                self.chromecast_device.set_volume(value / 100.0)
-            except Exception as e:
-                print(f"[Chromecast] set_volume() raised: {e}")  # Debug
+            # Dragging the slider fires this many times a second - only
+            # send the latest level, a moment after it stops changing.
+            self._pending_cast_volume = value / 100.0
+            if getattr(self, "_cast_volume_timer", None) is None:
+                self._cast_volume_timer = QTimer(self)
+                self._cast_volume_timer.setSingleShot(True)
+                self._cast_volume_timer.timeout.connect(self._send_pending_cast_volume)
+            self._cast_volume_timer.start(80)
+
+    def _send_pending_cast_volume(self):
+        device = self.chromecast_device
+        if device is None:
+            return
+        level = self._pending_cast_volume
+        self._cast_last_volume_set_ts = time.monotonic()
+        self._run_cast_call("set_volume", lambda: device.set_volume(level))
 
     def _adjust_volume_by(self, delta: int):
         # Backs the Up/Down keyboard shortcuts. Just moves the slider -
@@ -13167,17 +13345,22 @@ class AdaptiveMusicPlayer(QMainWindow):
         # playback actually was.
         self._save_resume_state()
 
+        # Scrobbles whose request hasn't answered yet would die with the
+        # app (os._exit doesn't wait for worker threads) - park them in the
+        # offline queue so the next launch sends them.
+        for entry in list(getattr(self, "_inflight_scrobbles", {}).values()):
+            self._add_pending_scrobble(entry)
+
         self.player.stop()
         self._chromecast_delay_timer.stop()
 
         if self.chromecast_device:
+            # Fire-and-forget STOP - cast_media_controller.stop() waits up
+            # to 10s for an answer, which hung quitting when the speaker
+            # was unreachable.
+            self._send_cast_media_command({"type": "STOP"})
             try:
-                if self.cast_media_controller:
-                    self.cast_media_controller.stop()
-            except Exception:
-                pass
-            try:
-                # cast_media_controller.stop() only sends a STOP command
+                # The STOP above only sends a STOP command
                 # over the existing connection - it doesn't close it. The
                 # Chromecast object keeps its own persistent background
                 # thread alive (reading/writing the cast socket, parsing
@@ -13186,7 +13369,7 @@ class AdaptiveMusicPlayer(QMainWindow):
                 # running native code when the interpreter starts tearing
                 # down module state on exit - which is what was segfaulting
                 # on quit.
-                self.chromecast_device.disconnect(timeout=2, blocking=True)
+                self.chromecast_device.disconnect(timeout=2)
             except TypeError:
                 # Older/newer pychromecast versions may not take these
                 # kwargs - fall back to the bare call rather than skip
