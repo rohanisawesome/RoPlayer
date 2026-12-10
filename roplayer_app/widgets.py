@@ -1,6 +1,7 @@
 """Reusable custom Qt widgets (lists, labels, sliders, buttons, title bar)."""
 from PyQt6.QtCore import (
     QEasingCurve,
+    QEvent,
     QParallelAnimationGroup,
     QPoint,
     QPointF,
@@ -35,6 +36,80 @@ from PyQt6.QtWidgets import (
 )
 from typing import Optional
 from roplayer_app.common import HOME_GRID_SIZE, UI_FONT_FAMILIES
+
+
+class ToastLabel(QLabel):
+    # A small rounded message that pops up just above the player bar and
+    # fades away by itself after a few seconds ("Added to queue", errors...).
+    # Clicks pass straight through it, so it never gets in the way.
+    SHOW_MS = 3500
+    FADE_MS = 220
+    MAX_WIDTH = 520
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setObjectName("Toast")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setWordWrap(True)
+        self.setStyleSheet(
+            "QLabel#Toast { background-color: rgba(22, 24, 30, 0.95); color: #FFFFFF;"
+            " border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px;"
+            " padding: 9px 18px; font-size: 13px; font-weight: 600; }"
+        )
+        self.bottom_widget: Optional[QWidget] = None  # sits just above this, if set
+        self._opacity = QGraphicsOpacityEffect(self)
+        self._opacity.setOpacity(0.0)
+        self.setGraphicsEffect(self._opacity)
+        self._fade = QPropertyAnimation(self._opacity, b"opacity", self)
+        self._fade.setDuration(self.FADE_MS)
+        self._fade.finished.connect(self._on_fade_finished)
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(lambda: self._fade_to(0.0))
+        self.hide()
+        parent.installEventFilter(self)
+
+    def show_message(self, text: str, duration_ms: Optional[int] = None):
+        text = (text or "").strip()
+        if not text:
+            return
+        self.setText(text)
+        # Size to the text on one line (only wrapping if it's really long);
+        # a word-wrapped QLabel's own adjustSize() picks a cramped width.
+        self.ensurePolished()
+        one_line = self.fontMetrics().horizontalAdvance(text) + 2 * 18 + 4
+        self.setFixedWidth(min(self.MAX_WIDTH, one_line))
+        self.setFixedHeight(self.heightForWidth(self.width()))
+        self._reposition()
+        self.show()
+        self.raise_()
+        self._fade_to(1.0)
+        self._hide_timer.start(duration_ms or self.SHOW_MS)
+
+    def _fade_to(self, target: float):
+        self._fade.stop()
+        self._fade.setStartValue(self._opacity.opacity())
+        self._fade.setEndValue(target)
+        self._fade.start()
+
+    def _on_fade_finished(self):
+        if self._opacity.opacity() <= 0.01:
+            self.hide()
+
+    def _reposition(self):
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        bottom = parent.height() - 24
+        if self.bottom_widget is not None and self.bottom_widget.isVisible():
+            bottom = self.bottom_widget.mapTo(parent, QPoint(0, 0)).y() - 14
+        self.move((parent.width() - self.width()) // 2, max(0, bottom - self.height()))
+
+    def eventFilter(self, obj, event):
+        if obj is self.parentWidget() and event.type() == QEvent.Type.Resize and self.isVisible():
+            self._reposition()
+        return False
 
 
 class ClickAnywhereSliderStyle(QProxyStyle):

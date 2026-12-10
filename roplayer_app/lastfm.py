@@ -57,6 +57,7 @@ class LastfmWorker(QThread):
         # rate-limited, expired session) - scrobbles that fail this way
         # get saved and resent later instead of being thrown away.
         self.retryable = False
+        self.response: dict = {}  # the parsed JSON reply, once it succeeds
 
     def run(self):
         settings = QSettings(ORG_NAME, APP_NAME)
@@ -123,6 +124,7 @@ class LastfmWorker(QThread):
                             self.task_finished.emit(False, "Failed to parse session key.")
                     else:
                         print(f"[Last.fm Log] Successfully executed API call: {action_name}")
+                        self.response = resp_data
                         self.task_finished.emit(True, action_name)
 
         except urllib.error.HTTPError as e:
@@ -332,11 +334,35 @@ class ArtistInfoFetcher(QThread):
 
 # Last.FM Connection Management Dialog UI
 # --------------------------------------------------------------------------
+class LastfmLovedFetcher(QThread):
+    # Asks Last.fm whether you've already loved a song (a plain read-only
+    # request, so no signing needed).
+    loved_status = pyqtSignal(str, str, bool)  # artist, title, loved?
+
+    def __init__(self, artist: str, title: str, username: str):
+        super().__init__()
+        self.artist, self.title, self.username = artist, title, username
+
+    def run(self):
+        query = urllib.parse.urlencode({
+            "method": "track.getInfo", "api_key": LASTFM_API_KEY, "artist": self.artist,
+            "track": self.title, "username": self.username, "autocorrect": "1", "format": "json",
+        })
+        try:
+            req = urllib.request.Request(f"https://ws.audioscrobbler.com/2.0/?{query}", headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=6) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            loved = str(data.get("track", {}).get("userloved", "0")) == "1"
+            self.loved_status.emit(self.artist, self.title, loved)
+        except Exception as e:
+            print(f"[Last.fm] Couldn't check loved status: {e}")  # Debug
+
+
 class LastfmLoginDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Configure Last.fm Scrobbler")
-        self.setFixedSize(380, 260)
+        self.setFixedSize(380, 300)
         self.settings = QSettings(ORG_NAME, APP_NAME)
 
         # Frameless dark design styling override
@@ -390,6 +416,18 @@ class LastfmLoginDialog(QDialog):
         self.toggle_cb.stateChanged.connect(self.handle_toggle_changed)
         layout.addWidget(self.toggle_cb)
 
+        # Scrobbles that couldn't be sent yet (offline, Last.fm down...) -
+        # only shown when there are some.
+        pending_row = QHBoxLayout()
+        self.pending_lbl = QLabel("", self)
+        self.pending_lbl.setStyleSheet("color: #F1C40F;")
+        self.retry_btn = QPushButton("Retry now", self)
+        self.retry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.retry_btn.clicked.connect(self.retry_pending_scrobbles)
+        pending_row.addWidget(self.pending_lbl, 1)
+        pending_row.addWidget(self.retry_btn)
+        layout.addLayout(pending_row)
+
         self.logout_btn = QPushButton("Logout from Last.fm", self)
         self.logout_btn.setStyleSheet("background-color: #c0392b; color: white; padding: 5px;")
         self.logout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -434,12 +472,37 @@ class LastfmLoginDialog(QDialog):
             self.toggle_cb.setChecked(is_enabled)
             self.toggle_cb.blockSignals(False)
 
+            self._refresh_pending_row()
             if is_enabled:
                 self.status_lbl.setText("Scrobbling enabled")
                 self.status_lbl.setStyleSheet("color: #2ECC71; font-weight: bold;")
             else:
                 self.status_lbl.setText("Scrobbling disabled")
                 self.status_lbl.setStyleSheet("color: #E74C3C; font-weight: bold;")
+
+    def _pending_count(self) -> int:
+        player = self.parent()
+        if player is None or not hasattr(player, "_load_pending_scrobbles"):
+            return 0
+        return len(player._load_pending_scrobbles())
+
+    def _refresh_pending_row(self):
+        count = self._pending_count()
+        logged_in = bool(self.settings.value("lfm_sk", None))
+        self.pending_lbl.setText(f"{count} scrobble{'s' if count != 1 else ''} waiting to send")
+        self.pending_lbl.setVisible(logged_in and count > 0)
+        self.retry_btn.setVisible(logged_in and count > 0)
+        self.retry_btn.setEnabled(True)
+        self.retry_btn.setText("Retry now")
+
+    def retry_pending_scrobbles(self):
+        player = self.parent()
+        if player is None:
+            return
+        self.retry_btn.setEnabled(False)
+        self.retry_btn.setText("Sending\u2026")
+        player._flush_pending_scrobbles()
+        QTimer.singleShot(4000, self._refresh_pending_row)  # the request has a 6s timeout; check back
 
     def handle_toggle_changed(self, state):
         try:
@@ -451,6 +514,10 @@ class LastfmLoginDialog(QDialog):
 
     def process_logout(self):
         self.settings.remove("lfm_sk")
+        self.settings.remove("lfm_user")
+        player = self.parent()
+        if player is not None and hasattr(player, "love_btn"):
+            player.love_btn.setVisible(False)
         self.pending_token = None
         QTimer.singleShot(0, self.refresh_ui_state)
 
@@ -595,8 +662,11 @@ class LastfmMixin:
 
         np_worker = LastfmWorker("nowplaying", np_params)
         np_worker.task_finished.connect(
+            # Sent on every song - never worth a pop-up, success or not
+            # (a failed one is usually just being offline).
             lambda success, msg: self.log_lastfm_response(
-                "Last.fm: Now Playing registered!" if success else f"Last.fm NP Error: {msg}"
+                "Last.fm: Now Playing registered!" if success else f"Last.fm NP Error: {msg}",
+                show=False,
             )
         )
         self.lfm_async_threads.append(np_worker)
@@ -641,7 +711,7 @@ class LastfmMixin:
     def _on_scrobble_finished(self, success: bool, msg: str, worker, entry: dict):
         getattr(self, "_inflight_scrobbles", {}).pop(id(worker), None)
         if success:
-            self.log_lastfm_response("Last.fm: Track scrobbled successfully!")
+            self.log_lastfm_response("Last.fm: Track scrobbled successfully!", show=False)
             # We're evidently online again - send anything that failed earlier.
             self._flush_pending_scrobbles()
         elif worker.retryable:
@@ -755,8 +825,90 @@ class LastfmMixin:
         self.lfm_async_threads.append(worker)
         worker.start()
 
-    def log_lastfm_response(self, msg: str):
-        self.status_label.setText(msg)
-        self.status_label.setVisible(True)
+    # --- Love button ---------------------------------------------------------
+    def _lastfm_username(self) -> str:
+        # Needed to ask whether a song is already loved. Looked up once from
+        # the session (user.getInfo) and remembered.
+        name = str(self.settings.value("lfm_user", "") or "")
+        if name or getattr(self, "_lfm_user_lookup_running", False):
+            return name
+        creds = self._get_lastfm_credentials()
+        if creds is None:
+            return ""
+        api_key, sk, _secret = creds
+        worker = LastfmWorker("user_info", {"method": "user.getInfo", "api_key": api_key, "sk": sk})
+
+        def _done(success, msg, w=worker):
+            self._lfm_user_lookup_running = False
+            user = (w.response.get("user") or {}).get("name", "") if success else ""
+            if user:
+                self.settings.setValue("lfm_user", user)
+                if getattr(self, "_love_track", None):
+                    self._update_love_button(*self._love_track)  # now we can check this song
+
+        worker.task_finished.connect(_done)
+        self._lfm_user_lookup_running = True
+        self.lfm_async_threads.append(worker)
+        worker.start()
+        return ""
+
+    def _update_love_button(self, artist: str, title: str):
+        # Called on every song change: show the heart (empty until we know
+        # better) and ask Last.fm whether this song is already loved.
+        self._love_track = (artist, title)
+        self._set_love_button_state(False)
+        logged_in = bool(self.settings.value("lfm_sk", None))
+        self.love_btn.setVisible(logged_in and artist != "Unknown Artist")
+        if not self.love_btn.isVisible():
+            return
+        username = self._lastfm_username()
+        if not username:
+            return
+        fetcher = LastfmLovedFetcher(artist, title, username)
+        fetcher.loved_status.connect(self._on_loved_status)
+        self.lfm_async_threads.append(fetcher)
+        fetcher.start()
+
+    def _on_loved_status(self, artist: str, title: str, loved: bool):
+        if getattr(self, "_love_track", None) == (artist, title):
+            self._set_love_button_state(loved)
+
+    def _set_love_button_state(self, loved: bool):
+        self._love_track_loved = loved
+        self.love_btn.setText("\u2665" if loved else "\u2661")
+        self.love_btn.setToolTip("Loved on Last.fm - click to unlove" if loved else "Love on Last.fm")
+        self.love_btn.setProperty("loved", "1" if loved else "0")
+        self.love_btn.style().unpolish(self.love_btn)
+        self.love_btn.style().polish(self.love_btn)
+
+    def toggle_love_current_track(self):
+        track = getattr(self, "_love_track", None)
+        creds = self._get_lastfm_credentials()
+        if not track or creds is None:
+            self.show_toast("Log in to Last.fm to love songs")
+            return
+        api_key, sk, _secret = creds
+        artist, title = track
+        love = not getattr(self, "_love_track_loved", False)
+        self._set_love_button_state(love)  # update right away; undone below if it fails
+        worker = LastfmWorker("love", {"method": "track.love" if love else "track.unlove",
+                                       "artist": artist, "track": title, "api_key": api_key, "sk": sk})
+
+        def _done(success, msg, t=track, was_love=love):
+            if success:
+                self.log_lastfm_response(f"Last.fm: {'loved' if was_love else 'unloved'} {t[1]}", show=False)
+            else:
+                if getattr(self, "_love_track", None) == t:
+                    self._set_love_button_state(not was_love)
+                self.show_toast(f"Couldn't {'love' if was_love else 'unlove'} that song on Last.fm: {msg}")
+
+        worker.task_finished.connect(_done)
+        self.lfm_async_threads.append(worker)
+        worker.start()
+
+    def log_lastfm_response(self, msg: str, show: bool = True):
+        print(f"[Last.fm] {msg}")  # Debug
+        if show:
+            self.show_toast(msg)
         # Garbage collect finished worker thread instances to keep memory consumption low
         self.lfm_async_threads = [t for t in self.lfm_async_threads if t.isRunning()]

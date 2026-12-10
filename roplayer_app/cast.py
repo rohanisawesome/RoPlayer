@@ -51,6 +51,7 @@ class CastMixin:
                                        f"Connected to {self.chromecast_device.name}.\nDisconnect?",
                                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
             if reply == QMessageBox.StandardButton.Yes:
+                self.settings.remove("last_cast_device")  # you chose to stop - don't reconnect next time
                 self.disconnect_chromecast()
             return
 
@@ -78,6 +79,41 @@ class CastMixin:
                 self.chromecast_scan_failed.emit(str(e))
 
         threading.Thread(target=discover, daemon=True).start()
+
+    def _auto_reconnect_chromecast(self):
+        name = self.settings.value("last_cast_device", "")
+        if not name or self.chromecast_device or self.chromecast_browser:
+            return
+        print(f"[Chromecast] Looking for last speaker: {name}")  # Debug
+
+        def find():
+            # Background thread: only network work and a signal here.
+            try:
+                casts, browser = pychromecast.get_listed_chromecasts(friendly_names=[name], discovery_timeout=8)
+            except Exception as e:
+                print(f"[Chromecast] Reconnect lookup failed: {e}")  # Debug
+                return
+            if casts:
+                self.chromecast_reconnect_found.emit(casts[0], browser)
+            else:
+                print(f"[Chromecast] {name} not found - not reconnecting")  # Debug
+                try:
+                    pychromecast.discovery.stop_discovery(browser)
+                except Exception:
+                    pass
+
+        threading.Thread(target=find, name="cast-reconnect", daemon=True).start()
+
+    def _handle_chromecast_reconnect_found(self, cast, browser):
+        if self.chromecast_device or self.chromecast_browser:
+            # You connected to something yourself in the meantime.
+            try:
+                pychromecast.discovery.stop_discovery(browser)
+            except Exception:
+                pass
+            return
+        self.chromecast_browser = browser  # kept alive for the connection, like a manual scan
+        self.connect_to_chromecast(cast)
 
     def _handle_chromecast_scan_failure(self, error_message: str):
         self.status_label.setText(f"Chromecast scan error: {error_message}")
@@ -154,7 +190,11 @@ class CastMixin:
         self.cast_media_controller = media_controller
 
         self.status_label.setText(f"✅ Connected to {cast.name}")
+        self.show_toast(f"Connected to {cast.name}")
         print(f"[Chromecast] Successfully connected to: {cast.name}")  # Debug
+        # Remembered so the next launch reconnects by itself (see
+        # _auto_reconnect_chromecast); forgotten if you disconnect.
+        self.settings.setValue("last_cast_device", cast.name)
 
         # Avoid playing through both the laptop and the cast device at once.
         self.audio_output.setMuted(True)
@@ -702,7 +742,15 @@ class CastMixin:
             # stalls silently after the first fraction of a second - exactly
             # the "plays briefly then stops" symptom seen when connecting
             # partway through a song.
-            self.local_http_server = _QuietThreadingHTTPServer(('0.0.0.0', self.local_server_port), Handler)
+            try:
+                self.local_http_server = _QuietThreadingHTTPServer(('0.0.0.0', self.local_server_port), Handler)
+            except OSError as e:
+                # Port taken (another RoPlayer, or some other app) - let the
+                # system pick a free one instead. The speaker is told the
+                # port in every song URL, so any port works.
+                print(f"[Chromecast] Port {self.local_server_port} unavailable ({e}) - using a free one")  # Debug
+                self.local_http_server = _QuietThreadingHTTPServer(('0.0.0.0', 0), Handler)
+                self.local_server_port = self.local_http_server.server_address[1]
             self.local_http_server.daemon_threads = True
             self.local_server_thread = threading.Thread(target=self.local_http_server.serve_forever, daemon=True)
             self.local_server_thread.start()

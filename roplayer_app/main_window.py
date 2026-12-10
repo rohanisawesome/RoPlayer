@@ -57,17 +57,19 @@ from roplayer_app.common import (
     APP_NAME,
     ARTIST_DETAIL_PHOTO_SIZE,
     CARD_SIZE,
+    clean_track_name,
+    COVER_SIZE,
     GRID_SIZE,
     ORG_NAME,
-    SUPPORTED_EXTENSIONS,
-    clean_track_name,
     simplify_multi_artist_credit,
+    SUPPORTED_EXTENSIONS,
 )
 from roplayer_app.lastfm import ArtistImageFetcher, ArtistInfoFetcher
 from roplayer_app.library import LibraryScanner
 from roplayer_app.widgets import (
     AutoHeightIconGrid,
     ClickAnywhereSliderStyle,
+    ToastLabel,
     ControlledScrollArea,
     CustomTitleBar,
     FadingStackedWidget,
@@ -84,7 +86,7 @@ from roplayer_app.widgets import (
 from roplayer_app.home import HomeMixin
 from roplayer_app.playlists import PlaylistsMixin
 from roplayer_app.artists import ArtistsMixin
-from roplayer_app.queue import QueueMixin
+from roplayer_app.play_queue import QueueMixin
 from roplayer_app.theme import ThemeMixin
 from roplayer_app.library import LibraryMixin
 from roplayer_app.lastfm import LastfmMixin
@@ -108,6 +110,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
     chromecast_player_state = pyqtSignal(str, str, str, float)  # player_state, idle_reason, content_id, current_time (s)
     chromecast_volume_changed = pyqtSignal(float)  # speaker volume 0.0-1.0, however it was changed
     chromecast_repeat_mode = pyqtSignal(str)  # REPEAT_OFF / REPEAT_ALL / REPEAT_SINGLE, as the speaker reports it
+    chromecast_reconnect_found = pyqtSignal(object, object)  # last-used speaker found at startup: cast, discovery browser
     mprisArtReady = pyqtSignal()  # fires whenever a background art write finishes
     mprisServiceReady = pyqtSignal()
 
@@ -167,6 +170,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
     # playlist is currently being browsed) is what's actually playing - see
     # _play_next_from_queue().
     QUEUE_KEY = "__queue__"
+    SEARCH_MAX_SONGS = 200  # song results shown at most, so a broad search stays quick
 
     # How the Playlists grid can be ordered - see _ordered_playlists() and
     # the sort button built in _build_playlists_view(). Persisted (see
@@ -354,6 +358,13 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self._sleep_timer.setSingleShot(True)
         self._sleep_timer.timeout.connect(self._pause_for_sleep_timer)
         self._sleep_at_track_end = False
+        # Ticks once a second while a timer runs: updates the countdown in
+        # the player bar and fades the music out over the last stretch.
+        self._sleep_tick = QTimer(self)
+        self._sleep_tick.setInterval(1000)
+        self._sleep_tick.timeout.connect(self._on_sleep_tick)
+        self._sleep_deadline = 0.0
+        self._sleep_fade_factor = 1.0
 
         # --- State ---------------------------------------------------------
         # Whether the Home shelves (Jump Back In, Made For You, Recently
@@ -548,6 +559,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self.chromecast_devices_found.connect(self._show_chromecast_device_menu)
         self.chromecast_scan_failed.connect(self._handle_chromecast_scan_failure)
         self.chromecast_connected.connect(self._handle_chromecast_connected)
+        self.chromecast_reconnect_found.connect(self._handle_chromecast_reconnect_found)
         self.chromecast_connect_failed.connect(self._handle_chromecast_connect_failed)
         self.chromecast_media_status.connect(self._handle_chromecast_media_status)
         self.chromecast_app_changed.connect(self._handle_chromecast_app_changed)
@@ -607,6 +619,10 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         # created later.
         self._setup_mpris()
         self.restore_last_folder()
+        # Reconnect to the speaker used last time, if it's on the network.
+        QTimer.singleShot(1500, self._auto_reconnect_chromecast)
+        # Send scrobbles saved last time (offline, or quit mid-request).
+        QTimer.singleShot(5000, self._flush_pending_scrobbles)
 
         # Restoring a maximized/full-screen window above doesn't need a
         # resize handle - set the size grip's initial visibility to match
@@ -679,7 +695,9 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         QStackedWidget.setCurrentIndex(self.view_stack, self.active_top_level_tab)
 
         body_layout.addWidget(self.view_stack, stretch=1)
-        body_layout.addWidget(self._build_transport_panel())
+        self._transport_panel = self._build_transport_panel()
+        body_layout.addWidget(self._transport_panel)
+        self.toast.bottom_widget = self._transport_panel
 
         master_layout.addLayout(body_layout, stretch=1)
 
@@ -709,6 +727,12 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         QShortcut(QKeySequence("Ctrl+Left"), self, activated=self.play_previous)
         QShortcut(QKeySequence("Ctrl+Right"), self, activated=self.play_next)
         QShortcut(QKeySequence(Qt.Key.Key_M), self, activated=self.toggle_mute)
+        # Ctrl+F jumps to search; Esc leaves it. Q / L open the queue / lyrics.
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search_box)
+        QShortcut(QKeySequence(Qt.Key.Key_Q), self, activated=self.toggle_queue_view)
+        QShortcut(QKeySequence(Qt.Key.Key_L), self, activated=self.toggle_lyrics_view)
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self.search_box, activated=self.search_box.clearFocus,
+                  context=Qt.ShortcutContext.WidgetShortcut)
 
         # Backs _crossfade_window() - a plain QLabel showing a frozen
         # snapshot of the window right before something's about to
@@ -905,7 +929,13 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self.search_box = QLineEdit(bar)
         self.search_box.setPlaceholderText("Search (min 3 chars)...")
         self.search_box.setClearButtonEnabled(True)
-        self.search_box.textChanged.connect(self.filter_library)
+        # Waits for a short pause in typing before searching, so a big
+        # library isn't re-searched on every single keystroke.
+        self._search_debounce = QTimer(self)
+        self._search_debounce.setSingleShot(True)
+        self._search_debounce.setInterval(180)
+        self._search_debounce.timeout.connect(lambda: self.filter_library(self.search_box.text()))
+        self.search_box.textChanged.connect(lambda _text: self._search_debounce.start())
         self.search_box.setFixedWidth(180)
         self.search_box.setObjectName("SearchBox")
         self.search_box.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -1273,11 +1303,15 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self.status_label = QLabel("", self)
         self.status_label.setObjectName("StatusLabel")
         self.status_label.setVisible(False)
-        # Notification banner UI removed per request. The rest of the app still
-        # calls status_label.setText(...)/.setVisible(True) in various places
-        # (Last.fm, library scanning, playback errors, etc.) - that logic is left
-        # untouched, we just make sure the widget itself never actually shows.
-        self.status_label.setVisible = lambda *args, **kwargs: None
+        # The old always-on status banner is gone (it was noisy). Code all
+        # over the app still does status_label.setText(...) then
+        # .setVisible(True) for messages worth seeing - that second call now
+        # pops the text up as a short toast instead. setText alone stays
+        # silent, which keeps routine updates (e.g. "Casting: <song>") quiet.
+        self.toast = ToastLabel(self)
+        self.status_label.setVisible = (
+            lambda visible=True, *args, **kwargs: self.show_toast(self.status_label.text()) if visible else None
+        )
 
         # Unlike status_label above, this one is meant to be seen - it's the
         # only visible feedback while a (re)scan is running, since a full
@@ -1582,6 +1616,23 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
 
         now_playing_layout.addWidget(self.now_playing_art)
         now_playing_layout.addLayout(text_stack_layout)
+
+        # Love/unlove the playing song on Last.fm (only shown when logged in).
+        self.love_btn = QPushButton("\u2661", self)
+        self.love_btn.setObjectName("LoveButton")
+        self.love_btn.setFixedSize(32, 32)
+        self.love_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.love_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.love_btn.setStyleSheet(
+            "QPushButton#LoveButton { background: transparent; border: none; font-size: 20px;"
+            " color: rgba(255,255,255,0.55); padding: 0px; }"
+            "QPushButton#LoveButton:hover { color: #FFFFFF; }"
+            "QPushButton#LoveButton[loved=\"1\"] { color: #FF4D6D; }"
+        )
+        self.love_btn.clicked.connect(self.toggle_love_current_track)
+        self.love_btn.setVisible(False)
+        now_playing_layout.addWidget(self.love_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+        now_playing_layout.addStretch(1)  # keeps the heart right next to the song name
         controls_row_layout.addLayout(now_playing_layout, stretch=3)
         
         controls_row_layout.addStretch(1)
@@ -1623,6 +1674,21 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         volume_layout.setContentsMargins(0, 0, 0, 0)
         volume_layout.setSpacing(6)
         volume_layout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        # Sleep timer countdown - only shown while one is running; click to cancel.
+        self.sleep_timer_btn = QPushButton("", self)
+        self.sleep_timer_btn.setObjectName("SleepTimerButton")
+        self.sleep_timer_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sleep_timer_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.sleep_timer_btn.setToolTip("Sleep timer - click to cancel")
+        self.sleep_timer_btn.setStyleSheet(
+            "QPushButton#SleepTimerButton { background: rgba(255,255,255,0.08); border: none;"
+            " border-radius: 12px; padding: 4px 10px; font-size: 12px; font-weight: 600; color: #FFFFFF; }"
+            "QPushButton#SleepTimerButton:hover { background: rgba(255,255,255,0.16); }"
+        )
+        self.sleep_timer_btn.clicked.connect(self._cancel_sleep_timer_from_button)
+        self.sleep_timer_btn.setVisible(False)
+        volume_layout.addWidget(self.sleep_timer_btn)
 
         self.loop_btn = MorphingLoopButton(self)
         self.loop_btn.setObjectName("LoopButton")
@@ -1820,9 +1886,18 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         if card.mode == "playlist":
             self.show_playlist_card_context_menu(card)
             return
+        if card.mode == "album" and card.album_key and card.album_key.startswith(self.MIX_KEY_PREFIX):
+            # A Home mix: not pinnable, but it can be queued or kept as a playlist.
+            menu = QMenu(self)
+            menu.addAction("Save as Playlist...").triggered.connect(
+                lambda checked=False, k=card.album_key: self.save_mix_as_playlist(k))
+            menu.addSeparator()
+            self._add_queue_and_playlist_actions(menu, self.album_tracks.get(card.album_key, []))
+            menu.exec(QCursor.pos())
+            return
         if card.mode == "album":
-            if not card.album_key or card.album_key.startswith("__mix__"):
-                return  # a smart mix's tile isn't pinnable/queueable as "an album"
+            if not card.album_key:
+                return
             is_pinned = card.album_key in self.pinned_album_keys
             menu = QMenu(self)
             action = QAction("Unpin" if is_pinned else "Pin to top", self)
@@ -1912,12 +1987,38 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self.album_grid.clear()
         self._clear_card_selection()
         self.grid_mode = "search"
-        
+        # Results show in the Library tab - go there if you searched from
+        # somewhere else (Home, Playlists, Lyrics...), or nothing would show.
+        if self.view_stack.currentIndex() != self.TAB_LIBRARY:
+            self.switch_top_level_tab(self.TAB_LIBRARY)
+
+        # Results in this order: artists, playlists, albums, then songs.
+        # A click opens an artist/playlist/album; a song plays right away.
+        for group in self._artist_groups():
+            name = group["name"]
+            if query in name.lower():
+                pixmap = self.artist_image_bytes_to_pixmap(self._load_cached_artist_image(name), name, size=COVER_SIZE)
+                self._add_card(name, "artist", name, "Artist", pixmap)
+
+        for playlist_id, record in self._ordered_playlists():
+            key = self._playlist_key(playlist_id)
+            meta = self.album_display_meta.get(key)
+            if meta and query in str(record.get("name", "")).lower():
+                self._add_card(key, "playlist", meta["title"], "Playlist", meta["pixmap"], is_mix=True)
+
+        for album_key in self.sorted_album_keys:
+            meta = self.album_display_meta[album_key]
+            if query in meta["title"].lower():
+                self._add_card(album_key, "album", meta["title"], meta["artist"], meta["pixmap"])
+
+        song_count = 0
         for album_key in self.sorted_album_keys:
             meta = self.album_display_meta[album_key]
             tracks = self.album_tracks[album_key]
-            
+
             for path in tracks:
+                if song_count >= self.SEARCH_MAX_SONGS:
+                    break  # plenty - more typing narrows it down
                 track_title = self.get_track_title(path)
                 if query in track_title.lower() or query in meta["artist"].lower():
                     card = self._add_card(album_key, "track", track_title, meta["artist"], meta["pixmap"], track_path=path)
@@ -1926,6 +2027,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
                     # cards (see refresh_home_shelves) need the
                     # double-click gate.
                     card.plays_immediately_on_click = True
+                    song_count += 1
         self.album_grid.update_height()
         self._refresh_now_playing_outlines(force=True)
 
@@ -2102,6 +2204,19 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self.pinned_grid.viewport().update()
 
     def handle_card_clicked(self, card: AlbumCardWidget):
+        # Artist and playlist cards only show up in Library as search results.
+        if card.mode == "artist":
+            # Clear the search without re-running it (that would rebuild
+            # the Library grid right over the artist page).
+            self.search_box.blockSignals(True)
+            self.search_box.clear()
+            self.search_box.blockSignals(False)
+            self._search_debounce.stop()
+            self.handle_artist_card_clicked(card.album_key)
+            return
+        if card.mode == "playlist" and self.grid_mode == "search":
+            self.open_playlist_detail_view(card.album_key)
+            return
         if card.mode == "track":
             # Deliberately not set_selected_card() here - a "selected"
             # ring on a track card would just be a static "you clicked
@@ -2172,6 +2287,8 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
                 self.play_track_at(0)
 
     def handle_card_double_clicked(self, card: AlbumCardWidget):
+        if card.mode == "artist":
+            return  # the single click already opened the artist page
         if card.plays_immediately_on_click:
             return  # already started playing on the single click above
         is_mix_card = card.mode == "album" and card.album_key and card.album_key.startswith(self.MIX_KEY_PREFIX)
@@ -2515,6 +2632,15 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
                 self._resize_start_geometry = None
                 return True
         return super().eventFilter(obj, event)
+
+    def _focus_search_box(self):
+        self.search_box.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.search_box.selectAll()
+
+    def show_toast(self, text: str, duration_ms: Optional[int] = None):
+        print(f"[Toast] {text}")  # Debug
+        if hasattr(self, "toast"):
+            self.toast.show_message(text, duration_ms)
 
     def closeEvent(self, event):
         self.settings.setValue("window_geometry", self.saveGeometry())

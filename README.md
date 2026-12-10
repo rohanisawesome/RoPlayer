@@ -19,7 +19,7 @@ Auto-generated, YouTube Music-style shelves built entirely from your own local l
 
 ### Library
 
-Recursively scans a folder of local audio files — `.mp3`, `.flac`, `.m4a`, `.mp4`, `.ogg`, `.oga`, `.wav`, `.wma`, `.aac` — grouping tracks into albums by folder and tag metadata, with cover art and metadata pulled straight from your files via Mutagen. Pin favorite albums to keep them anchored at the front of the grid regardless of sort order, and use the search bar (3+ characters) for instant filtering across your whole collection.
+Recursively scans a folder of local audio files — `.mp3`, `.flac`, `.m4a`, `.mp4`, `.ogg`, `.oga`, `.wav`, `.wma`, `.aac` — grouping tracks into albums by folder and tag metadata, with cover art and metadata pulled straight from your files via Mutagen. Pin favorite albums to keep them anchored at the front of the grid regardless of sort order, and use the search bar (3+ characters) for instant filtering across your whole collection. New, removed or edited files are picked up automatically when the app starts.
 
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/fdaed95e-41ad-414e-a0ba-49ebc7b6db7c" />
 
@@ -31,7 +31,7 @@ Dedicated pages per artist, pulling public bio text, listener counts, and play c
 
 ### Playlists
 
-Build your own playlists from any tracks in your library: add and remove tracks, reorder, rename, delete, and set a custom cover image per playlist, independent of whatever art the tracks themselves carry.
+Build your own playlists from any tracks in your library: add and remove tracks (select several with Ctrl/Shift-click), drag to reorder, rename, duplicate, delete, import/export M3U, and set a custom cover image per playlist, independent of whatever art the tracks themselves carry. Any Home mix can be saved as a regular playlist with **Save as Playlist**.
 
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/3ade342e-442f-4d81-bafe-44beddc72b4d" />
 
@@ -43,16 +43,20 @@ A dedicated full-screen panel that follows along as a track plays. RoPlayer read
 
 ### Playback
 
-- **Playback modes** — shuffle and repeat (off / repeat playlist / repeat one track), with playback position remembered between sessions
+- **Playback modes** — shuffle and repeat (off / repeat playlist / repeat one track)
+- **Picks up where you left off** — the song, position, playlist/mix and your queue are all remembered between sessions
 - **Queue** — a dedicated up-next view separate from whatever playlist or album you're currently browsing
+- **Sleep timer** — shows a countdown in the player bar (click it to cancel) and fades the music out before pausing
+- **Search** — finds artists, playlists, albums and songs
 - **Showcase view** — hit `Tab` for a distraction-free, full-screen now-playing view
 - **Dynamic theming** — the app's accent color shifts to match whatever's playing, pulled straight from that track's own cover art, with a smooth crossfade between themes
-- **Keyboard shortcuts** — `Space` to play/pause, `Tab` to toggle Showcase view
+- **Keyboard shortcuts** — `Space` play/pause, `Tab` Showcase view, `←`/`→` seek 5s, `Ctrl+←`/`Ctrl+→` previous/next, `↑`/`↓` volume, `M` mute, `Ctrl+F` search, `Q` queue, `L` lyrics
+- **Pop-up messages** — short notices for things like "Added to queue" or errors
 
 ### Integration
 
-- **Last.fm scrobbling** — logs in via your browser, tracks now-playing status, and scrobbles as you listen
-- **Chromecast support** — cast playback to any Chromecast device on your network
+- **Last.fm scrobbling** — logs in via your browser, tracks now-playing status, and scrobbles as you listen; scrobbles made offline are saved and sent later. **Love** songs with the heart in the player bar
+- **Chromecast support** — cast playback to any Chromecast device on your network, with "Hey Google" / Google Home app controls; reconnects to your last speaker automatically
 - **MPRIS2 integration** — media keys, system tray widgets, and lock-screen "now playing" info on Linux desktops (KDE Plasma, GNOME, etc.) via D-Bus
 
 ## Requirements
@@ -141,7 +145,7 @@ Launch RoPlayer and point it at your music folder to build your library. From th
 | --- | --- |
 | `main_window.py` | The main window: builds the UI and ties everything together |
 | `playback.py` | Playing tracks, next/previous, shuffle/repeat, timeline, volume, sleep timer |
-| `queue.py` | The play queue (Up Next) |
+| `play_queue.py` | The play queue (Up Next) |
 | `library.py` | Scanning your music folder and the library cache |
 | `home.py` | Home shelves and smart mixes |
 | `playlists.py` | Your playlists and the playlist page |

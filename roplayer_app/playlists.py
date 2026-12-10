@@ -13,6 +13,7 @@ from PyQt6.QtCore import (
     QPoint,
     QSize,
     Qt,
+    QTimer,
 )
 from PyQt6.QtGui import (
     QAction,
@@ -84,9 +85,27 @@ class PlaylistsMixin:
         else:
             self._sync_user_playlists_into_library()
         key = self._playlist_key(playlist_id)
+        self._sync_playing_playlist(key)
         if self.browsing_album_key == key:
             self.display_album_tracks_by_key(self.browsing_album_key)
         self._refresh_playlist_detail_if_open(key)
+
+    def _sync_playing_playlist(self, key: str):
+        # If the edited playlist is the one playing, play from its new track
+        # list (reordered/added/removed songs) while staying on the same
+        # song - otherwise "next" follows the old order and the playing-row
+        # highlight lands on the wrong song.
+        if self.active_playing_album_key != key:
+            return
+        new_tracks = list(self.album_tracks.get(key, []))
+        old = self.active_playing_tracks
+        current = old[self.current_track_index] if 0 <= self.current_track_index < len(old) else None
+        if current is None or current not in new_tracks:
+            return  # the playing song was removed - finish it, then carry on from the new list
+        self.active_playing_tracks = new_tracks
+        self.current_track_index = new_tracks.index(current)
+        if self.playback_mode == 3:
+            self._regenerate_shuffle_order()
 
     def _sync_user_playlists_into_library(self):
         # Mirrors every saved playlist into album_tracks/album_display_meta
@@ -167,6 +186,32 @@ class PlaylistsMixin:
         }
         self._on_playlist_changed(playlist_id)
         return playlist_id
+
+    def duplicate_playlist(self, playlist_id: str):
+        record = self.user_playlists.get(playlist_id)
+        if not record:
+            return
+        new_id = self.create_playlist(f"{record.get('name', 'Playlist')} (copy)", record.get("track_paths", []))
+        if record.get("cover_bytes"):
+            self.user_playlists[new_id]["cover_bytes"] = record["cover_bytes"]
+            self._on_playlist_changed(new_id)
+        self.show_toast(f"Made a copy: \u201c{self.user_playlists[new_id]['name']}\u201d")
+
+    def save_mix_as_playlist(self, mix_key: str):
+        # Turns a Home mix (which changes as you listen) into a normal
+        # playlist you can edit and that stays as it is.
+        tracks = self.album_tracks.get(mix_key, [])
+        if not tracks:
+            self.show_toast("That mix is empty right now")
+            return
+        meta = self.album_display_meta.get(mix_key) or {}
+        default = meta.get("title") or "Saved Mix"
+        name, ok = QInputDialog.getText(self, "Save as Playlist", "Playlist name:", QLineEdit.EchoMode.Normal, default)
+        if not ok:
+            return
+        new_id = self.create_playlist(name.strip() or default, tracks)
+        noun = "song" if len(tracks) == 1 else "songs"
+        self.show_toast(f"Saved \u201c{self.user_playlists[new_id]['name']}\u201d with {len(tracks)} {noun}")
 
     def prompt_new_playlist(self, initial_track_paths: Optional[list] = None):
         name, ok = QInputDialog.getText(self, "New Playlist", "Playlist name:")
@@ -757,7 +802,12 @@ class PlaylistsMixin:
         self.playlist_detail_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.playlist_detail_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.playlist_detail_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.playlist_detail_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        # Ctrl/Shift-click to select several songs (right-click then acts on
+        # all of them); drag rows to reorder a playlist (not a mix).
+        self.playlist_detail_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.playlist_detail_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.playlist_detail_list.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.playlist_detail_list.model().rowsMoved.connect(self._on_playlist_detail_reordered)
         self.playlist_detail_list.itemDoubleClicked.connect(self._play_playlist_detail_item)
         self.playlist_detail_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.playlist_detail_list.customContextMenuRequested.connect(self._show_playlist_detail_context_menu)
@@ -849,7 +899,7 @@ class PlaylistsMixin:
             Qt.CursorShape.PointingHandCursor if is_playlist else Qt.CursorShape.ArrowCursor
         )
         self.playlist_detail_title.setToolTip("Click to rename" if is_playlist else "")
-        self.playlist_detail_menu_btn.setVisible(is_playlist)
+        self.playlist_detail_menu_btn.setVisible(bool(track_paths) or is_playlist)  # mixes get "Save as Playlist" 
 
         count = len(track_paths)
         track_word = "track" if count == 1 else "tracks"
@@ -866,6 +916,10 @@ class PlaylistsMixin:
         key = self.playlist_detail_key
         self.playlist_detail_list.clear()
         track_paths = self.album_tracks.get(key, []) if key else []
+        is_playlist = bool(key and key.startswith(self.PLAYLIST_KEY_PREFIX))
+        self.playlist_detail_list.setDragDropMode(
+            QAbstractItemView.DragDropMode.InternalMove if is_playlist else QAbstractItemView.DragDropMode.NoDragDrop
+        )
         self.playlist_detail_empty_label.setVisible(not track_paths)
         self.playlist_detail_list.setVisible(bool(track_paths))
 
@@ -884,6 +938,7 @@ class PlaylistsMixin:
             row_widget = PlaylistTrackRowWidget(i, pixmap, title, artist_name, duration_text)
             item = QListWidgetItem()
             item.setSizeHint(QSize(0, 56))
+            item.setData(Qt.ItemDataRole.UserRole, path)
             self.playlist_detail_list.addItem(item)
             self.playlist_detail_list.setItemWidget(item, row_widget)
 
@@ -933,6 +988,28 @@ class PlaylistsMixin:
         else:
             self.play_playlist(self.playlist_detail_key)
 
+    def _on_playlist_detail_reordered(self, *args):
+        # The rows already moved on screen; save the new order once the
+        # drop has finished (rebuilding the list mid-drop isn't safe).
+        QTimer.singleShot(0, self._save_playlist_detail_order)
+
+    def _save_playlist_detail_order(self):
+        key = self.playlist_detail_key
+        if not key or not key.startswith(self.PLAYLIST_KEY_PREFIX):
+            return
+        playlist_id = key[len(self.PLAYLIST_KEY_PREFIX):]
+        record = self.user_playlists.get(playlist_id)
+        if not record:
+            return
+        new_order = [self.playlist_detail_list.item(i).data(Qt.ItemDataRole.UserRole)
+                     for i in range(self.playlist_detail_list.count())]
+        if None in new_order or sorted(new_order) != sorted(record["track_paths"]):
+            self._refresh_playlist_detail_list()  # something odd happened - redraw from saved data
+            return
+        if new_order != record["track_paths"]:
+            record["track_paths"] = new_order
+            self._on_playlist_changed(playlist_id)
+
     def _play_playlist_detail_item(self, item: QListWidgetItem):
         row = self.playlist_detail_list.row(item)
         if self.playlist_detail_key:
@@ -947,21 +1024,31 @@ class PlaylistsMixin:
         track_paths = self.album_tracks.get(key, []) if key else []
         if not (0 <= row < len(track_paths)):
             return
-        path = track_paths[row]
+        # Right-clicking one of several selected songs acts on all of them;
+        # right-clicking anywhere else acts on just that song.
+        selected_rows = sorted(self.playlist_detail_list.row(i) for i in self.playlist_detail_list.selectedItems())
+        if row not in selected_rows:
+            self.playlist_detail_list.clearSelection()
+            item.setSelected(True)
+            selected_rows = [row]
+        rows = [r for r in selected_rows if 0 <= r < len(track_paths)]
+        paths = [track_paths[r] for r in rows]
 
         menu = QMenu(self)
-        play_action = QAction("Play", self)
-        play_action.triggered.connect(lambda checked=False, k=key, r=row: self.play_playlist(k, start_row=r))
-        menu.addAction(play_action)
-        menu.addSeparator()
-        self._add_queue_and_playlist_actions(menu, [path])
+        if len(rows) == 1:
+            play_action = QAction("Play", self)
+            play_action.triggered.connect(lambda checked=False, k=key, r=row: self.play_playlist(k, start_row=r))
+            menu.addAction(play_action)
+            menu.addSeparator()
+        self._add_queue_and_playlist_actions(menu, paths)
 
         if key and key.startswith(self.PLAYLIST_KEY_PREFIX):
             playlist_id = key[len(self.PLAYLIST_KEY_PREFIX):]
             menu.addSeparator()
-            remove_action = QAction("Remove from Playlist", self)
+            label = "Remove from Playlist" if len(rows) == 1 else f"Remove {len(rows)} Songs from Playlist"
+            remove_action = QAction(label, self)
             remove_action.triggered.connect(
-                lambda checked=False, pid=playlist_id, r=row: self.remove_track_from_playlist_at(pid, r)
+                lambda checked=False, pid=playlist_id, rs=rows: self.remove_tracks_from_playlist_at_rows(pid, rs)
             )
             menu.addAction(remove_action)
         # Deliberately no "Remove from Mix" for a __mix__ key here - the
@@ -993,20 +1080,24 @@ class PlaylistsMixin:
         if self.user_playlists[playlist_id].get("cover_bytes"):
             add("Remove Cover Image", self.clear_playlist_cover_image)
         menu.addSeparator()
+        add("Duplicate", self.duplicate_playlist)
         add("Export as M3U...", self.export_playlist_as_m3u)
         menu.addSeparator()
         add("Delete Playlist", self.prompt_delete_playlist)
 
     def show_playlist_detail_menu(self):
         key = self.playlist_detail_key
-        if not key or not key.startswith(self.PLAYLIST_KEY_PREFIX):
+        if not key:
             return
-        playlist_id = key[len(self.PLAYLIST_KEY_PREFIX):]
-        if playlist_id not in self.user_playlists:
-            return
-
         menu = QMenu(self)
-        self._add_playlist_edit_actions(menu, playlist_id)
+        if key.startswith(self.PLAYLIST_KEY_PREFIX):
+            playlist_id = key[len(self.PLAYLIST_KEY_PREFIX):]
+            if playlist_id not in self.user_playlists:
+                return
+            self._add_playlist_edit_actions(menu, playlist_id)
+        else:  # a Home mix
+            menu.addAction("Save as Playlist...").triggered.connect(
+                lambda checked=False, k=key: self.save_mix_as_playlist(k))
 
         menu.exec(self.playlist_detail_menu_btn.mapToGlobal(QPoint(0, self.playlist_detail_menu_btn.height())))
 

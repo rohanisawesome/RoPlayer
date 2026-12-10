@@ -445,7 +445,7 @@ class ThemeMixin:
                 background: transparent;
             }}
             QListWidget#PlaylistDetailList::item:hover {{ background: transparent; }}
-            QListWidget#PlaylistDetailList::item:selected {{ background: transparent; }}
+            QListWidget#PlaylistDetailList::item:selected {{ background-color: rgba(255, 255, 255, 0.09); border-radius: 8px; }}
 
             QWidget#PlaylistDetailPage {{ background: transparent; }}
             QLabel#PlaylistDetailCover {{

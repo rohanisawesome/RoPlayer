@@ -391,6 +391,7 @@ class QueueMixin:
         return QueueTrackRowWidget(pixmap, title, artist_name)
 
     def _refresh_queue_panel(self):
+        self._save_queue_state()  # the queue is remembered between launches
         # Lights up queue_btn whenever anything's manually queued,
         # independent of whether the queue view itself is currently open -
         # a quick visual "yes, something's queued" affordance from the
@@ -486,6 +487,7 @@ class QueueMixin:
             self.queue_list_widget.item(i).data(Qt.ItemDataRole.UserRole)
             for i in range(self.queue_list_widget.count())
         ]
+        self._save_queue_state()
 
     def _handle_queue_item_double_clicked(self, item: QListWidgetItem):
         self._play_queue_item_at(self.queue_list_widget.row(item))

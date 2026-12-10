@@ -1,4 +1,5 @@
 """Playback: playing tracks, next/previous, shuffle/repeat, timeline, volume, sleep timer."""
+import json
 import os
 import random
 import time
@@ -206,6 +207,7 @@ class PlaybackMixin:
         if self.artist_filter_name:
             self._refresh_artist_your_stats(self.artist_filter_name, animate=False)
         session_key = self.settings.value("lfm_sk", None)
+        self._update_love_button(final_artist, track_title)
 
         # Don't ping Last.fm as "now playing" for a resumed-but-not-yet-
         # actually-playing track - nothing is actually playing yet.
@@ -233,34 +235,85 @@ class PlaybackMixin:
         # second timer for it - it wants the same "don't lose more than
         # ~10s of it on a crash" guarantee anyway.
         self._save_listening_time()
+        self._save_queue_state()
         if self.current_track_index == -1 or not self.active_playing_album_key:
             return
         self.settings.setValue("resume_album_key", self.active_playing_album_key)
         self.settings.setValue("resume_track_row", self.current_track_index)
         self.settings.setValue("resume_position_ms", self.player.position())
+        # Playlists, mixes and queued songs aren't folders the scanner can
+        # rebuild, so remember the exact song list being played too.
+        if self._is_synthetic_playback_key(self.active_playing_album_key):
+            self.settings.setValue("resume_tracks", json.dumps(self.active_playing_tracks))
+        else:
+            self.settings.remove("resume_tracks")
+
+    def _save_queue_state(self):
+        # The Up Next queue, and (while playing from it) what to go back
+        # to once it runs out - so both survive closing the app. Not until
+        # the saved queue has been loaded, or startup would wipe it.
+        if not getattr(self, "_queue_restored", False):
+            return
+        self.settings.setValue("resume_queue", json.dumps(list(self.play_queue)))
+        ctx = self._queue_return_context
+        if ctx is not None and self.active_playing_album_key == self.QUEUE_KEY:
+            tracks, key, index = ctx
+            self.settings.setValue("resume_queue_return", json.dumps([list(tracks), key, index]))
+        else:
+            self.settings.remove("resume_queue_return")
+
+    def _restore_queue_state(self):
+        self._queue_restored = True
+        def load(name):
+            try:
+                return json.loads(self.settings.value(name, "") or "null")
+            except (TypeError, ValueError):
+                return None
+        queue = load("resume_queue")
+        if isinstance(queue, list):
+            self.play_queue = [p for p in queue if isinstance(p, str) and os.path.exists(p)]
+        ctx = load("resume_queue_return")
+        if (isinstance(ctx, list) and len(ctx) == 3 and isinstance(ctx[0], list)
+                and isinstance(ctx[1], str) and isinstance(ctx[2], int)):
+            self._queue_return_context = ([p for p in ctx[0] if isinstance(p, str)], ctx[1], ctx[2])
+        if self.play_queue:
+            self._refresh_queue_panel()
 
     def _resolve_resume_target(self) -> tuple:
         # Pure lookup, no side effects - just figures out what (if
         # anything) should be resumed, so on_scan_complete can pre-set
         # browsing_album_key before the grid is built (for the selection
         # highlight) and actually load it after. Returns
-        # (album_key, track_row, position_ms), or (None, -1, 0) if there's
-        # nothing valid to resume (first-ever launch, or the saved album
-        # isn't in the library anymore).
+        # (album_key, track_row, position_ms, tracks), or (None, -1, 0, [])
+        # if there's nothing valid to resume (first-ever launch, or the
+        # saved album isn't in the library anymore).
+        nothing = (None, -1, 0, [])
         album_key = self.settings.value("resume_album_key", None)
-        if not album_key or album_key not in self.album_tracks:
-            return None, -1, 0
+        if not album_key:
+            return nothing
+        if self._is_synthetic_playback_key(album_key):
+            # A playlist, mix or queued song - use the saved song list.
+            try:
+                tracks = json.loads(self.settings.value("resume_tracks", "") or "[]")
+            except (TypeError, ValueError):
+                return nothing
+            if not isinstance(tracks, list) or not all(isinstance(p, str) for p in tracks):
+                return nothing
+        elif album_key in self.album_tracks:
+            tracks = self.album_tracks[album_key]
+        else:
+            return nothing
 
         try:
             row = int(self.settings.value("resume_track_row", -1))
             position_ms = int(self.settings.value("resume_position_ms", 0))
         except (TypeError, ValueError):
-            return None, -1, 0
+            return nothing
 
-        if not (0 <= row < len(self.album_tracks[album_key])):
-            return None, -1, 0
+        if not (0 <= row < len(tracks)) or not os.path.exists(tracks[row]):
+            return nothing
 
-        return album_key, row, max(0, position_ms)
+        return album_key, row, max(0, position_ms), list(tracks)
 
     def _regenerate_shuffle_order(self):
         # A fresh shuffled visiting order for the current
@@ -418,16 +471,61 @@ class PlaybackMixin:
         # "track_end" ("End of current track") - see the Options > Sleep
         # Timer submenu above.
         self._sleep_timer.stop()
+        self._stop_sleep_countdown()
         self._sleep_at_track_end = False
         if option is None:
             self.status_label.setText("Sleep timer turned off")
         elif option == "track_end":
             self._sleep_at_track_end = True
             self.status_label.setText("Playback will pause at the end of this track")
+            self.sleep_timer_btn.setText("\U0001F319 End of song")
+            self.sleep_timer_btn.setVisible(True)
         else:
             self._sleep_timer.start(option * 60 * 1000)
+            self._sleep_deadline = time.monotonic() + option * 60
+            self._sleep_tick.start()
+            self._on_sleep_tick()
+            self.sleep_timer_btn.setVisible(True)
             self.status_label.setText(f"Sleep timer set for {option} minutes")
         self.status_label.setVisible(True)
+
+    SLEEP_FADE_SECONDS = 30  # music fades out over the timer's last 30 seconds
+
+    def _on_sleep_tick(self):
+        remaining = max(0, int(round(self._sleep_deadline - time.monotonic())))
+        self.sleep_timer_btn.setText(f"\U0001F319 {remaining // 60}:{remaining % 60:02d}")
+        factor = min(1.0, remaining / self.SLEEP_FADE_SECONDS)
+        if factor < 1.0 and self.is_playing:
+            self._apply_sleep_fade(factor)
+
+    def _apply_sleep_fade(self, factor: float):
+        # Lowers the actual output (not the volume slider) so the slider
+        # still shows your normal level and it can be put back afterwards.
+        self._sleep_fade_factor = factor
+        level = self.volume_slider.value() / 100.0 * factor
+        self.audio_output.setVolume(level)
+        device = self.chromecast_device
+        if device is not None and int(factor * self.SLEEP_FADE_SECONDS) % 2 == 0:
+            self._cast_last_volume_set_ts = time.monotonic()  # don't copy this back onto the slider
+            self._run_cast_call("sleep fade", lambda: device.set_volume(level))
+
+    def _stop_sleep_countdown(self):
+        self._sleep_tick.stop()
+        if hasattr(self, "sleep_timer_btn"):
+            self.sleep_timer_btn.setVisible(False)
+        if self._sleep_fade_factor < 1.0:
+            # Put the volume back to where the slider says.
+            self._sleep_fade_factor = 1.0
+            level = self.volume_slider.value() / 100.0
+            self.audio_output.setVolume(level)
+            device = self.chromecast_device
+            if device is not None:
+                self._cast_last_volume_set_ts = time.monotonic()
+                self._run_cast_call("sleep fade restore", lambda: device.set_volume(level))
+
+    def _cancel_sleep_timer_from_button(self):
+        self._reset_sleep_timer_menu_to_off()
+        self.set_sleep_timer(None)
 
     def _reset_sleep_timer_menu_to_off(self):
         # Called once a sleep timer actually fires (or the "end of track"
@@ -441,6 +539,7 @@ class PlaybackMixin:
         self._reset_sleep_timer_menu_to_off()
         if self.is_playing:
             self.toggle_play()
+        self._stop_sleep_countdown()  # after pausing, so the volume comes back silently
         self.status_label.setText("Sleep timer elapsed \u2014 playback paused")
         self.status_label.setVisible(True)
 

@@ -8,11 +8,45 @@ from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QFileDialog
 from typing import Optional
 from roplayer_app.common import (
-    SUPPORTED_EXTENSIONS,
     app_data_dir,
     read_track_tags,
     read_track_title,
+    SUPPORTED_EXTENSIONS,
+    write_json_atomic,
 )
+
+
+class LibraryChangeChecker(QThread):
+    # Quick startup check: lists the audio files in the music folder (no
+    # tag reading, so it's fast) and reports whether anything was added,
+    # removed, or edited since the library cache was written.
+    result = pyqtSignal(bool, int, int)  # changed?, songs added, songs removed
+
+    def __init__(self, root_folder: str, known_paths: set, cache_mtime: float):
+        super().__init__()
+        self.root_folder = root_folder
+        self.known_paths = known_paths
+        self.cache_mtime = cache_mtime
+
+    def run(self):
+        found = set()
+        edited = False
+        try:
+            for root, dirs, files in os.walk(self.root_folder):
+                for filename in files:
+                    if os.path.splitext(filename)[1].lower() in SUPPORTED_EXTENSIONS:
+                        path = os.path.join(root, filename)
+                        found.add(path)
+                        if not edited and path in self.known_paths:
+                            try:
+                                edited = os.path.getmtime(path) > self.cache_mtime
+                            except OSError:
+                                pass
+        except OSError:
+            return  # folder gone/unreadable - leave the cached library alone
+        added = len(found - self.known_paths)
+        removed = len(self.known_paths - found)
+        self.result.emit(bool(added or removed or edited), added, removed)
 
 
 class LibraryScanner(QThread):
@@ -105,9 +139,11 @@ class LibraryMixin:
             cached_albums = self._load_library_cache(last_folder)
             if cached_albums is not None:
                 # Instant load from the last scan's cache - no "Scanning
-                # library..." wait on every launch. Use Options > Rescan
-                # Folder to pick up changes made on disk since then.
+                # library..." wait on every launch - then check in the
+                # background whether songs were added/removed since, and
+                # quietly rescan if so.
                 self.on_scan_complete(cached_albums)
+                self._check_library_for_changes(last_folder)
             else:
                 self.start_scan(last_folder)
 
@@ -160,12 +196,48 @@ class LibraryMixin:
                     "track_titles": record.get("track_titles", {}),
                     "added_ts": record.get("added_ts", 0),
                 }
-            with open(self._library_cache_path(), "w", encoding="utf-8") as f:
-                json.dump({"folder": folder, "albums": serializable_albums}, f)
+            write_json_atomic(self._library_cache_path(), {"folder": folder, "albums": serializable_albums})
         except OSError:
             # Non-fatal - worst case we just re-scan next launch instead of
             # loading from cache.
             pass
+
+    def _check_library_for_changes(self, folder: str):
+        # Only real albums (playlists/mixes live in album_tracks too).
+        known = {p for key, paths in self.album_tracks.items()
+                 if not self._is_synthetic_playback_key(key) for p in paths}
+        try:
+            cache_mtime = os.path.getmtime(self._library_cache_path())
+        except OSError:
+            cache_mtime = 0.0
+        self._change_checker = LibraryChangeChecker(folder, known, cache_mtime)
+        self._change_checker.result.connect(
+            lambda changed, added, removed, f=folder: self._on_library_change_check(f, changed, added, removed))
+        self._change_checker.start()
+
+    def _on_library_change_check(self, folder: str, changed: bool, added: int, removed: int):
+        if not changed or folder != self.music_folder:
+            return
+        if self.scanner and self.scanner.isRunning():
+            return  # a scan is already happening
+        print(f"[Library] Changed on disk (+{added} / -{removed}) - rescanning in the background")  # Debug
+        self._background_scan_counts = (added, removed)
+        self.scanner = LibraryScanner(folder)
+        self.scanner.scan_complete.connect(self._on_background_scan_complete)
+        self.scanner.scan_failed.connect(lambda msg: print(f"[Library] Background rescan failed: {msg}"))  # Debug
+        self.scanner.start()
+
+    def _on_background_scan_complete(self, albums: dict):
+        if not albums:
+            return  # never swap a working library for an empty one in the background
+        self.on_scan_complete(albums)
+        added, removed = getattr(self, "_background_scan_counts", (0, 0))
+        parts = []
+        if added:
+            parts.append(f"{added} new song{'s' if added != 1 else ''}")
+        if removed:
+            parts.append(f"{removed} removed")
+        self.show_toast("Library updated" + (f": {', '.join(parts)}" if parts else ""))
 
     def rescan_current_folder(self):
         if not self.music_folder or not os.path.isdir(self.music_folder):
@@ -268,10 +340,10 @@ class LibraryMixin:
         # highlight through the exact same mechanism a normal click uses
         # (see _add_card), rather than needing separate lookup/selection
         # code after the fact.
-        resume_album_key, resume_row, resume_position_ms = (None, -1, 0)
+        resume_album_key, resume_row, resume_position_ms, resume_tracks = (None, -1, 0, [])
         if not self._resume_attempted:
-            resume_album_key, resume_row, resume_position_ms = self._resolve_resume_target()
-            if resume_album_key:
+            resume_album_key, resume_row, resume_position_ms, resume_tracks = self._resolve_resume_target()
+            if resume_album_key and not self._is_synthetic_playback_key(resume_album_key):
                 self.browsing_album_key = resume_album_key
 
         self.rebuild_album_grid()
@@ -293,12 +365,19 @@ class LibraryMixin:
         # library load each launch - not on a manual rescan/folder change
         # later, which shouldn't yank whatever the person is actively
         # doing back to some old saved track.
-        if not self._resume_attempted:
-            self._resume_attempted = True
-            if resume_album_key:
-                self._start_playing_browsed_album()
-                self.play_track_at(resume_row, autoplay=False, resume_position_ms=resume_position_ms)
+        first_load = not self._resume_attempted
+        self._resume_attempted = True
 
         self.refresh_home_shelves(force=True)
         self.refresh_artist_grid()
         self.rebuild_playlist_grid()
+
+        # Done after the playlists and mixes above exist, so a resumed
+        # playlist/mix has its name and cover ready.
+        if first_load:
+            self._restore_queue_state()
+            if resume_album_key:
+                self.active_playing_tracks = resume_tracks
+                self.active_playing_album_key = resume_album_key
+                self._refresh_now_playing_outlines()
+                self.play_track_at(resume_row, autoplay=False, resume_position_ms=resume_position_ms)
