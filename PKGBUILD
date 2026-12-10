@@ -1,9 +1,9 @@
 pkgname=roplayer
-pkgver=1.2.3
+pkgver=1.2.4
 pkgrel=1
 pkgdesc="RoPlayer - a desktop music player for Linux built with PyQt6"
 arch=('any')
-license=('GPL')
+license=('MIT')
 depends=('python' 'python-pyqt6' 'python-mutagen' 'python-pychromecast' 'python-dbus' 'python-gobject')
 
 package() {

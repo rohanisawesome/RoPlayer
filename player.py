@@ -36,7 +36,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QPushButton, QVBoxLayout, QHBoxLayout, QWidget,
     QSlider, QLabel, QFileDialog, QListWidget, QListWidgetItem,
     QAbstractItemView, QLineEdit, QGraphicsDropShadowEffect, QMenu,
-    QStackedWidget, QGraphicsOpacityEffect, QDialog, QFormLayout,
+    QStackedWidget, QGraphicsOpacityEffect, QDialog,
     QDialogButtonBox, QCheckBox, QMessageBox, QProxyStyle, QStyle, QProgressBar,
     QScrollArea, QFrame, QInputDialog
 )
@@ -128,8 +128,9 @@ ARTIST_STATS_MAX_AGE_SECONDS = 1 * 86400
 ARTIST_BIO_MAX_AGE_SECONDS = 90 * 86400
 ORG_NAME = "RoPlayer"
 APP_NAME = "RoPlayer"
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.4"
 APP_REPO_URL = "https://github.com/rohanisawesome/RoPlayer"
+USER_AGENT = f"RoPlayer/{APP_VERSION} (+{APP_REPO_URL})"
 
 # --------------------------------------------------------------------------
 # Last.fm application identity.
@@ -288,6 +289,16 @@ def normalize_track_title(title: str) -> str:
     stripped = re.sub(r"\(.*?\)|\[.*?\]", "", title.lower())
     return _TRACK_TITLE_NORMALIZE_RE.sub("", stripped)
 
+def app_data_dir() -> str:
+    # Where RoPlayer keeps its own data (play history, caches, scrobble
+    # queue...): ~/.local/share/RoPlayer/RoPlayer normally. Created on demand.
+    data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+    if not data_dir:
+        data_dir = os.path.expanduser(os.path.join("~", ".cache", APP_NAME))
+    os.makedirs(data_dir, exist_ok=True)
+    return data_dir
+
+
 def write_json_atomic(path: str, data) -> None:
     # Write to a temp file, flush it to disk, then swap it in - a crash or
     # power cut mid-save leaves the old file intact instead of a half-written
@@ -410,12 +421,10 @@ class LastfmWorker(QThread):
     # offline, 16 = temporary error, 29 = rate limit exceeded.
     RETRYABLE_ERROR_CODES = (9, 11, 16, 29)
 
-    def __init__(self, method_type, params, secret, session_key=None):
+    def __init__(self, method_type, params):
         super().__init__()
         self.method_type = method_type  # "scrobble", "nowplaying", etc.
         self.initial_params = params if isinstance(params, dict) else {}
-        self.secret = secret
-        self.session_key = session_key
         # Set when a failure is temporary (offline, timeout, Last.fm down,
         # rate-limited, expired session) - scrobbles that fail this way
         # get saved and resent later instead of being thrown away.
@@ -427,7 +436,7 @@ class LastfmWorker(QThread):
         api_secret = LASTFM_API_SECRET
         saved_sk = settings.value("lfm_sk", "").strip()
 
-        if not api_key or not api_secret or api_secret == "PUT_YOUR_LASTFM_API_SECRET_HERE":
+        if not api_key or not api_secret:
             self.task_finished.emit(False, "Missing Last.fm API Key or Secret in source configuration.")
             return
 
@@ -440,7 +449,6 @@ class LastfmWorker(QThread):
         action_map = {
             "auth.getToken": "get_token",
             "auth.getSession": "get_session",
-            "auth.getMobileSession": "auth",
             "track.updateNowPlaying": "now_playing",
             "track.scrobble": "scrobble",
         }
@@ -460,7 +468,7 @@ class LastfmWorker(QThread):
         try:
             data = urllib.parse.urlencode(params).encode("utf-8")
             req = urllib.request.Request("https://ws.audioscrobbler.com/2.0/", data=data)
-            req.add_header("User-Agent", "RoPlayer/2.0")
+            req.add_header("User-Agent", USER_AGENT)
 
             with urllib.request.urlopen(req, timeout=6) as response:
                 resp_data = json.loads(response.read().decode("utf-8"))
@@ -551,7 +559,7 @@ class ArtistImageFetcher(QThread):
             # have actually heard of") is far more reliable than trusting
             # whichever one the search put first.
             search_url = f"https://api.deezer.com/search/artist?q={query}&limit=10"
-            req = urllib.request.Request(search_url, headers={"User-Agent": "RoPlayer/1.0"})
+            req = urllib.request.Request(search_url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=6) as response:
                 data = json.loads(response.read().decode("utf-8"))
             results = data.get("data") or []
@@ -569,7 +577,7 @@ class ArtistImageFetcher(QThread):
             picture_url = best.get("picture_big") or best.get("picture_medium") or best.get("picture")
             if not picture_url:
                 return None
-            img_req = urllib.request.Request(picture_url, headers={"User-Agent": "RoPlayer/1.0"})
+            img_req = urllib.request.Request(picture_url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(img_req, timeout=6) as response:
                 return response.read()
         except Exception:
@@ -608,7 +616,7 @@ class ArtistInfoFetcher(QThread):
                 f"?method=artist.getinfo&artist={query}&api_key={LASTFM_API_KEY}"
                 "&format=json&autocorrect=1"
             )
-            req = urllib.request.Request(url, headers={"User-Agent": "RoPlayer/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=6) as response:
                 data = json.loads(response.read().decode("utf-8"))
             artist_data = data.get("artist")
@@ -633,7 +641,7 @@ class ArtistInfoFetcher(QThread):
                     f"?method=artist.gettoptracks&artist={query}&api_key={LASTFM_API_KEY}"
                     "&format=json&autocorrect=1&limit=15"
                 )
-                req = urllib.request.Request(url, headers={"User-Agent": "RoPlayer/1.0"})
+                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
                 with urllib.request.urlopen(req, timeout=6) as response:
                     data = json.loads(response.read().decode("utf-8"))
                 raw_tracks = ((data.get("toptracks", {}) or {}).get("track", [])) or []
@@ -672,7 +680,7 @@ class ArtistInfoFetcher(QThread):
                     f"?method=artist.gettopalbums&artist={query}&api_key={LASTFM_API_KEY}"
                     "&format=json&autocorrect=1&limit=10"
                 )
-                req = urllib.request.Request(url, headers={"User-Agent": "RoPlayer/1.0"})
+                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
                 with urllib.request.urlopen(req, timeout=6) as response:
                     data = json.loads(response.read().decode("utf-8"))
                 raw_albums = ((data.get("topalbums", {}) or {}).get("album", [])) or []
@@ -826,7 +834,7 @@ class LastfmLoginDialog(QDialog):
         self._auth_in_progress = True
 
         params = {"method": "auth.getToken"}
-        self.worker = LastfmWorker("get_token", params, LASTFM_API_SECRET)
+        self.worker = LastfmWorker("get_token", params)
         self.worker.task_finished.connect(self.on_token_received)
         self.worker.finished.connect(self.worker.deleteLater)
         self.worker.start()
@@ -862,7 +870,7 @@ class LastfmLoginDialog(QDialog):
         self._auth_in_progress = True
 
         params = {"method": "auth.getSession", "token": self.pending_token}
-        self.worker = LastfmWorker("get_session", params, LASTFM_API_SECRET)
+        self.worker = LastfmWorker("get_session", params)
         self.worker.task_finished.connect(self.on_lastfm_finished)
         self.worker.finished.connect(self.worker.deleteLater)
         self.worker.start()
@@ -1007,7 +1015,8 @@ class SettingsDialog(QDialog):
                 color: rgba(255,255,255,0.7);
             }}
             QPushButton#DialogCloseButton:hover {{ background-color: {self._ACCENT}; color: #FFFFFF; }}
-            QLabel {{ color: #FFFFFF; }}
+            /* Labels sit on cards/panels - never paint their own box. */
+            QLabel {{ color: #FFFFFF; background: transparent; border: none; }}
             QWidget#SettingsSidebar {{
                 background-color: #121317;
                 border-right: 1px solid rgba(255,255,255,0.06);
@@ -1211,9 +1220,9 @@ class SettingsDialog(QDialog):
         layout.setSpacing(10)
         icon_lbl = QLabel(icon, row)
         icon_lbl.setFixedWidth(16)
-        icon_lbl.setStyleSheet("font-size: 13px; color: rgba(255,255,255,0.7); background: transparent; border: none;")
+        icon_lbl.setStyleSheet("font-size: 13px; color: rgba(255,255,255,0.7);")
         text_lbl = QLabel(text, row)
-        text_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.85); background: transparent; border: none;")
+        text_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: rgba(255,255,255,0.85);")
         layout.addWidget(icon_lbl)
         layout.addWidget(text_lbl)
         layout.addStretch(1)
@@ -1277,13 +1286,13 @@ class SettingsDialog(QDialog):
         text_col = QVBoxLayout()
         text_col.setSpacing(2)
         title_lbl = QLabel("Fan-favorite flame badge", card)
-        title_lbl.setStyleSheet("font-size: 13px; font-weight: 700; background: transparent; border: none;")
+        title_lbl.setStyleSheet("font-size: 13px; font-weight: 700;")
         desc_lbl = QLabel(
             "Shows a \U0001F525 next to whichever album is each artist's most-listened-to "
             "on Last.fm, in the Artist view.", card
         )
         desc_lbl.setWordWrap(True)
-        desc_lbl.setStyleSheet("font-size: 11px; color: rgba(255,255,255,0.5); background: transparent; border: none;")
+        desc_lbl.setStyleSheet("font-size: 11px; color: rgba(255,255,255,0.5);")
         text_col.addWidget(title_lbl)
         text_col.addWidget(desc_lbl)
         row.addLayout(text_col, stretch=1)
@@ -1346,7 +1355,7 @@ class SettingsDialog(QDialog):
                 "Nothing tracked yet \u2014 play a few songs and check back here.", empty_card
             )
             empty_lbl.setWordWrap(True)
-            empty_lbl.setStyleSheet("font-size: 12px; color: rgba(255,255,255,0.6); background: transparent; border: none;")
+            empty_lbl.setStyleSheet("font-size: 12px; color: rgba(255,255,255,0.6);")
             empty_layout.addWidget(empty_lbl)
             page_layout.addWidget(empty_card)
             page_layout.addStretch(1)
@@ -1369,7 +1378,7 @@ class SettingsDialog(QDialog):
         # --- Your Favorites ----------------------------------------------
         favorites_card, favorites_layout = self._build_card_container()
         favorites_title = QLabel("Your Favorites", favorites_card)
-        favorites_title.setStyleSheet("font-size: 13px; font-weight: 700; background: transparent; border: none;")
+        favorites_title.setStyleSheet("font-size: 13px; font-weight: 700;")
         favorites_layout.addWidget(favorites_title)
 
         favorite_rows = []
@@ -1477,10 +1486,10 @@ class SettingsDialog(QDialog):
         card_layout.setSpacing(2)
         value_lbl = QLabel(value, card)
         value_lbl.setWordWrap(True)
-        value_lbl.setStyleSheet(f"font-size: 20px; font-weight: 800; color: {self._ACCENT}; background: transparent; border: none;")
+        value_lbl.setStyleSheet(f"font-size: 20px; font-weight: 800; color: {self._ACCENT};")
         label_lbl = QLabel(label.upper(), card)
         label_lbl.setWordWrap(True)
-        label_lbl.setStyleSheet("font-size: 10px; font-weight: 700; color: rgba(255,255,255,0.45); background: transparent; border: none;")
+        label_lbl.setStyleSheet("font-size: 10px; font-weight: 700; color: rgba(255,255,255,0.45);")
         card_layout.addWidget(value_lbl)
         card_layout.addWidget(label_lbl)
         return card
@@ -1495,9 +1504,9 @@ class SettingsDialog(QDialog):
 
         caption_row = QHBoxLayout()
         caption_lbl = QLabel(caption.upper(), container)
-        caption_lbl.setStyleSheet("font-size: 10px; font-weight: 800; color: rgba(255,255,255,0.4); background: transparent; border: none;")
+        caption_lbl.setStyleSheet("font-size: 10px; font-weight: 800; color: rgba(255,255,255,0.4);")
         count_lbl = QLabel(f"{count}\u00d7 played", container)
-        count_lbl.setStyleSheet(f"font-size: 10px; font-weight: 800; color: {self._ACCENT}; background: transparent; border: none;")
+        count_lbl.setStyleSheet(f"font-size: 10px; font-weight: 800; color: {self._ACCENT};")
         caption_row.addWidget(caption_lbl)
         caption_row.addStretch(1)
         caption_row.addWidget(count_lbl)
@@ -1505,7 +1514,7 @@ class SettingsDialog(QDialog):
 
         text_lbl = QLabel(text, container)
         text_lbl.setWordWrap(True)
-        text_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #FFFFFF; background: transparent; border: none;")
+        text_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #FFFFFF;")
         col.addWidget(text_lbl)
         return col
 
@@ -1515,7 +1524,7 @@ class SettingsDialog(QDialog):
         # whatever it's handed, numbered from 1.
         card, card_layout = self._build_card_container()
         title_lbl = QLabel(heading, card)
-        title_lbl.setStyleSheet("font-size: 13px; font-weight: 700; background: transparent; border: none;")
+        title_lbl.setStyleSheet("font-size: 13px; font-weight: 700;")
         card_layout.addWidget(title_lbl)
 
         for i, (main_text, sub_text, count) in enumerate(entries, start=1):
@@ -1537,24 +1546,24 @@ class SettingsDialog(QDialog):
         rank_lbl.setFixedWidth(16)
         rank_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         rank_color = self._ACCENT if rank == 1 else "rgba(255,255,255,0.4)"
-        rank_lbl.setStyleSheet(f"font-size: 12px; font-weight: 800; color: {rank_color}; background: transparent; border: none;")
+        rank_lbl.setStyleSheet(f"font-size: 12px; font-weight: 800; color: {rank_color};")
         row.addWidget(rank_lbl, alignment=Qt.AlignmentFlag.AlignTop)
 
         text_col = QVBoxLayout()
         text_col.setSpacing(0)
         main_lbl = QLabel(main_text, container)
         main_lbl.setWordWrap(True)
-        main_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #FFFFFF; background: transparent; border: none;")
+        main_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #FFFFFF;")
         text_col.addWidget(main_lbl)
         if sub_text:
             sub_lbl = QLabel(sub_text, container)
             sub_lbl.setWordWrap(True)
-            sub_lbl.setStyleSheet("font-size: 10px; color: rgba(255,255,255,0.45); background: transparent; border: none;")
+            sub_lbl.setStyleSheet("font-size: 10px; color: rgba(255,255,255,0.45);")
             text_col.addWidget(sub_lbl)
         row.addLayout(text_col, stretch=1)
 
         count_lbl = QLabel(f"{count}\u00d7", container)
-        count_lbl.setStyleSheet("font-size: 11px; font-weight: 700; color: rgba(255,255,255,0.55); background: transparent; border: none;")
+        count_lbl.setStyleSheet("font-size: 11px; font-weight: 700; color: rgba(255,255,255,0.55);")
         row.addWidget(count_lbl, alignment=Qt.AlignmentFlag.AlignTop)
         return row
 
@@ -1610,9 +1619,9 @@ class SettingsDialog(QDialog):
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
         title_lbl = QLabel("RoPlayer", card)
-        title_lbl.setStyleSheet("font-size: 16px; font-weight: 800; background: transparent; border: none;")
+        title_lbl.setStyleSheet("font-size: 16px; font-weight: 800;")
         version_lbl = QLabel(f"v{APP_VERSION}", card)
-        version_lbl.setStyleSheet("font-size: 11px; color: rgba(255,255,255,0.45); background: transparent; border: none;")
+        version_lbl.setStyleSheet("font-size: 11px; color: rgba(255,255,255,0.45);")
         title_col.addWidget(title_lbl)
         title_col.addWidget(version_lbl)
         top_row.addLayout(title_col)
@@ -1626,7 +1635,7 @@ class SettingsDialog(QDialog):
                 80, 80, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
             )
             icon_lbl.setPixmap(rounded)
-            icon_lbl.setStyleSheet("background: transparent; border: none; border-radius: 20px;")
+            icon_lbl.setStyleSheet("border-radius: 20px;")
             top_row.addWidget(icon_lbl)
         card_layout.addLayout(top_row)
 
@@ -1638,12 +1647,12 @@ class SettingsDialog(QDialog):
         # Current year only, not a range starting from some guessed launch
         # date this dialog has no way to actually know.
         copyright_lbl = QLabel(f"Copyright \u00a9 {time.strftime('%Y')} Rohan", card)
-        copyright_lbl.setStyleSheet("font-size: 12px; color: rgba(255,255,255,0.75); background: transparent; border: none;")
+        copyright_lbl.setStyleSheet("font-size: 12px; color: rgba(255,255,255,0.75);")
         card_layout.addWidget(copyright_lbl)
 
         disclaimer_lbl = QLabel("This program comes with absolutely no warranty.", card)
         disclaimer_lbl.setWordWrap(True)
-        disclaimer_lbl.setStyleSheet("font-size: 11px; color: rgba(255,255,255,0.45); background: transparent; border: none;")
+        disclaimer_lbl.setStyleSheet("font-size: 11px; color: rgba(255,255,255,0.45);")
         card_layout.addWidget(disclaimer_lbl)
 
         card_layout.addStretch(1)
@@ -1660,11 +1669,11 @@ class SettingsDialog(QDialog):
         card, card_layout = self._build_card_container()
 
         title_lbl = QLabel("Credits", card)
-        title_lbl.setStyleSheet("font-size: 16px; font-weight: 800; background: transparent; border: none;")
+        title_lbl.setStyleSheet("font-size: 16px; font-weight: 800;")
         card_layout.addWidget(title_lbl)
 
         subtitle_lbl = QLabel("People and project links.", card)
-        subtitle_lbl.setStyleSheet("font-size: 11px; color: rgba(255,255,255,0.45); background: transparent; border: none;")
+        subtitle_lbl.setStyleSheet("font-size: 11px; color: rgba(255,255,255,0.45);")
         card_layout.addWidget(subtitle_lbl)
 
         divider = QFrame(card)
@@ -1674,9 +1683,9 @@ class SettingsDialog(QDialog):
 
         created_row = QHBoxLayout()
         created_label = QLabel("Created by", card)
-        created_label.setStyleSheet("font-size: 12px; color: rgba(255,255,255,0.55); background: transparent; border: none;")
+        created_label.setStyleSheet("font-size: 12px; color: rgba(255,255,255,0.55);")
         created_value = QLabel("Rohan", card)
-        created_value.setStyleSheet("font-size: 12px; font-weight: 700; color: #FFFFFF; background: transparent; border: none;")
+        created_value.setStyleSheet("font-size: 12px; font-weight: 700; color: #FFFFFF;")
         created_row.addWidget(created_label)
         created_row.addSpacing(6)
         created_row.addWidget(created_value)
@@ -2190,6 +2199,7 @@ class NowPlayingListWidget(ControlledScrollListWidget):
     # jump the highlight instantly; this is what lets it glide smoothly
     # down to the next track when playback advances instead.
     BASE_PIXEL_SIZE = 13  # pinned so the whole list has a known, consistent text size
+    HIGHLIGHT_ALPHA = 36  # opacity of the now-playing pill
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2211,7 +2221,10 @@ class NowPlayingListWidget(ControlledScrollListWidget):
             self._highlight_anim.stop()
         super().clear()
 
-    def _set_bold(self, row: int, is_bold: bool):
+    def _set_row_playing(self, row: int, is_bold: bool):
+        # Marks a row as the playing one while the highlight passes over it.
+        # Here that's bolding the plain-text item; PlaylistDetailListWidget
+        # overrides it for its widget rows.
         item = self.item(row) if 0 <= row < self.count() else None
         if item is None:
             return
@@ -2236,14 +2249,14 @@ class NowPlayingListWidget(ControlledScrollListWidget):
         # become the new now-playing row.
         for r in self._swept_rows:
             if r != row:
-                self._set_bold(r, False)
+                self._set_row_playing(r, False)
         self._swept_rows = []
 
         self._now_playing_row = row
         new_item = self.item(row) if 0 <= row < self.count() else None
 
         if new_item is None:
-            self._set_bold(previous_row, False)
+            self._set_row_playing(previous_row, False)
             self._highlight_visible = False
             self.viewport().update()
             return
@@ -2252,8 +2265,8 @@ class NowPlayingListWidget(ControlledScrollListWidget):
         target_y = float(self.visualItemRect(new_item).y())
 
         if not animate or start_y is None or previous_row == row:
-            self._set_bold(previous_row, False)
-            self._set_bold(row, True)
+            self._set_row_playing(previous_row, False)
+            self._set_row_playing(row, True)
             self._highlight_y = target_y
             self._highlight_visible = True
             self.viewport().update()
@@ -2291,14 +2304,14 @@ class NowPlayingListWidget(ControlledScrollListWidget):
             current_row = max(lo, min(hi, round(virtual_row)))
 
             for r in affected_rows:
-                self._set_bold(r, r == current_row)
+                self._set_row_playing(r, r == current_row)
 
         def _on_finished():
             # Safety net so every swept row lands on its exact final
             # state even if a rounding quirk left one slightly off after
             # the last tweened frame.
             for r in affected_rows:
-                self._set_bold(r, r == row)
+                self._set_row_playing(r, r == row)
             self._swept_rows = []
 
         anim.valueChanged.connect(_apply)
@@ -2324,7 +2337,7 @@ class NowPlayingListWidget(ControlledScrollListWidget):
                 painter = QPainter(self.viewport())
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(255, 255, 255, 36))
+                painter.setBrush(QColor(255, 255, 255, self.HIGHLIGHT_ALPHA))
                 highlight_rect = QRectF(row_rect.x(), y, row_rect.width(), row_rect.height())
                 painter.drawRoundedRect(highlight_rect, 8, 8)
                 painter.end()
@@ -2464,19 +2477,13 @@ class CustomTitleBar(QWidget):
         super().__init__(parent)
         self.setObjectName("CustomTitleBar")
         self.setFixedHeight(46)
-        self._drag_active = False
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             window_handle = self.window().windowHandle()
             if window_handle is not None:
                 window_handle.startSystemMove()
-                self._drag_active = True
         super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        self._drag_active = False
-        super().leaveEvent(event)
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -3813,36 +3820,11 @@ class PlaylistTrackRowWidget(QWidget):
             painter.end()
 
 
-class PlaylistDetailListWidget(ControlledScrollListWidget):
-    # The Playlist Tracks view's track list. Gives it the exact same
-    # "highlight glides smoothly to the new now-playing row, bolding each
-    # row it passes over along the way" transition NowPlayingListWidget
-    # already gives the Library page's own track list (see that class,
-    # which this is deliberately modeled on) - just adapted for rows that
-    # are full PlaylistTrackRowWidget item widgets instead of plain text
-    # items. This widget owns the sliding highlight's animation/geometry;
-    # whether a given row's own text renders bold/marked is delegated to
-    # that row's own set_now_playing(), rather than a bare
-    # QListWidgetItem font tweak the way NowPlayingListWidget does it.
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._now_playing_row = -1
-        self._highlight_visible = False
-        self._highlight_y = 0.0
-        self._highlight_anim: Optional[QVariantAnimation] = None
-        self._swept_rows: list[int] = []
-
-    def clear(self):
-        # Mirrors NowPlayingListWidget.clear() - about to be repopulated
-        # with a different (or the same, freshly rebuilt) playlist's rows,
-        # so whatever row indices/animation state were mid-flight no
-        # longer mean anything.
-        self._now_playing_row = -1
-        self._highlight_visible = False
-        self._swept_rows = []
-        if self._highlight_anim is not None and self._highlight_anim.state() == QVariantAnimation.State.Running:
-            self._highlight_anim.stop()
-        super().clear()
+class PlaylistDetailListWidget(NowPlayingListWidget):
+    # The Playlist Tracks view's track list: the same gliding now-playing
+    # highlight as NowPlayingListWidget, but its rows are full
+    # PlaylistTrackRowWidget widgets, which draw their own "playing" look.
+    HIGHLIGHT_ALPHA = 22
 
     def _row_widget(self, row: int) -> Optional[PlaylistTrackRowWidget]:
         item = self.item(row) if 0 <= row < self.count() else None
@@ -3855,108 +3837,6 @@ class PlaylistDetailListWidget(ControlledScrollListWidget):
         widget = self._row_widget(row)
         if widget is not None:
             widget.set_now_playing(is_playing)
-
-    def set_now_playing_row(self, row: int, animate: bool = True):
-        previous_row = self._now_playing_row
-        previous_item = self.item(previous_row) if 0 <= previous_row < self.count() else None
-        # Capture where the highlight actually is on screen right now
-        # (before anything changes) as the animation's start point - same
-        # reasoning as NowPlayingListWidget.set_now_playing_row.
-        start_y = self.visualItemRect(previous_item).y() if previous_item is not None else None
-
-        if self._highlight_anim is not None and self._highlight_anim.state() == QVariantAnimation.State.Running:
-            self._highlight_anim.stop()
-
-        # A previous sweep might have left a row's widget marked "playing"
-        # partway through it (e.g. skipping tracks quickly) - clear
-        # anything left over before starting a new one.
-        for r in self._swept_rows:
-            if r != row:
-                self._set_row_playing(r, False)
-        self._swept_rows = []
-
-        self._now_playing_row = row
-        new_item = self.item(row) if 0 <= row < self.count() else None
-
-        if new_item is None:
-            self._set_row_playing(previous_row, False)
-            self._highlight_visible = False
-            self.viewport().update()
-            return
-
-        self.scrollToItem(new_item, QAbstractItemView.ScrollHint.EnsureVisible)
-        target_y = float(self.visualItemRect(new_item).y())
-
-        if not animate or start_y is None or previous_row == row:
-            self._set_row_playing(previous_row, False)
-            self._set_row_playing(row, True)
-            self._highlight_y = target_y
-            self._highlight_visible = True
-            self.viewport().update()
-            return
-
-        # Every row between the old and new now-playing row - not just
-        # those two - gets marked "playing" for its moment as the
-        # highlight visually sweeps across it.
-        lo, hi = (previous_row, row) if previous_row < row else (row, previous_row)
-        affected_rows = [r for r in range(lo, hi + 1) if 0 <= r < self.count()]
-        self._swept_rows = affected_rows
-
-        row_height = self.visualItemRect(new_item).height() or 1
-        lo_item = self.item(lo)
-        lo_row_y = self.visualItemRect(lo_item).y() if lo_item is not None else start_y
-
-        self._highlight_visible = True
-        anim = QVariantAnimation(self)
-        anim.setDuration(260)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        anim.setStartValue(0.0)
-        anim.setEndValue(1.0)
-
-        def _apply(t, start_y=start_y, target_y=target_y, lo=lo, hi=hi,
-                   lo_row_y=lo_row_y, row_height=row_height, affected_rows=affected_rows):
-            self._highlight_y = start_y + (target_y - start_y) * t
-            self.viewport().update()
-
-            virtual_row = lo + (self._highlight_y - lo_row_y) / row_height
-            current_row = max(lo, min(hi, round(virtual_row)))
-            for r in affected_rows:
-                self._set_row_playing(r, r == current_row)
-
-        def _on_finished():
-            for r in affected_rows:
-                self._set_row_playing(r, r == row)
-            self._swept_rows = []
-
-        anim.valueChanged.connect(_apply)
-        anim.finished.connect(_on_finished)
-        self._highlight_anim = anim
-        anim.start()
-
-    def paintEvent(self, event):
-        if self._highlight_visible and 0 <= self._now_playing_row < self.count():
-            item = self.item(self._now_playing_row)
-            if item is not None:
-                row_rect = self.visualItemRect(item)
-                is_animating = (
-                    self._highlight_anim is not None
-                    and self._highlight_anim.state() == QVariantAnimation.State.Running
-                )
-                y = self._highlight_y if is_animating else row_rect.y()
-
-                painter = QPainter(self.viewport())
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(255, 255, 255, 22))
-                highlight_rect = QRectF(row_rect.x(), y, row_rect.width(), row_rect.height())
-                painter.drawRoundedRect(highlight_rect, 8, 8)
-                painter.end()
-        # Row content is drawn by each item's real child widget
-        # (PlaylistTrackRowWidget), which always composites above
-        # whatever this base paintEvent draws - so painting the
-        # highlight before or after here makes no visual difference,
-        # unlike NowPlayingListWidget's plain-text items.
-        super().paintEvent(event)
 
 
 class TopSongsHighlightOverlay(QWidget):
@@ -4145,7 +4025,6 @@ class AdaptiveMusicPlayer(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("RoPlayer")
-        self.scrobble_timer = QTimer(self)
         self.setGeometry(100, 100, 1150, 750)  # default for first-ever launch
         self.setMinimumSize(820, 560)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
@@ -4974,23 +4853,6 @@ class AdaptiveMusicPlayer(QMainWindow):
         # isn't knowable yet, rather than depending on some later,
         # unrelated event like a tab switch to ever correct it.
 
-    def switch_top_level_tab_instant(self, index: int):
-        # Bypasses FadingStackedWidget's crossfade entirely (by calling the
-        # plain QStackedWidget implementation it overrides, directly)
-        # rather than animating - kept as a general-purpose option for any
-        # future case that genuinely needs an instant page switch, even
-        # though the artist-detail "Back" button that originally motivated
-        # this ended up not needing it after all (see close_artist_detail_view -
-        # the real fix there was not rebuilding Library's grid immediately
-        # before the switch, not avoiding the crossfade itself).
-        self.active_top_level_tab = index
-        QStackedWidget.setCurrentIndex(self.view_stack, index)
-        self._refresh_nav_tab_buttons()
-        if index == self.TAB_HOME:
-            self.refresh_home_shelves()
-        elif index == self.TAB_PLAYLISTS:
-            self.rebuild_playlist_grid()
-
     def _refresh_nav_tab_buttons(self):
         for index, btn in self.tab_buttons.items():
             btn.setProperty("active", "1" if index == self.active_top_level_tab else "0")
@@ -5318,9 +5180,6 @@ class AdaptiveMusicPlayer(QMainWindow):
             "mix_style": style,
         }
 
-    def _save_mix_track_overrides(self):
-        self.settings.setValue(self.MIX_OVERRIDES_SETTINGS_KEY, json.dumps(self.mix_track_overrides))
-
     # --------------------------------------------------- User playlists --
     # Real, user-created "make my own playlist, add whatever I want, name
     # it, save it" playlists - built on top of the exact same __mix__-style
@@ -5335,6 +5194,20 @@ class AdaptiveMusicPlayer(QMainWindow):
 
     def _save_user_playlists(self):
         self.settings.setValue("user_playlists", json.dumps(self.user_playlists))
+
+    def _on_playlist_changed(self, playlist_id: str):
+        # Everything that has to happen after a playlist is created/edited:
+        # save it, mirror it into the library, redraw the Playlists grid, and
+        # refresh the track panel / detail page if that playlist is open.
+        self._save_user_playlists()
+        if hasattr(self, "playlist_grid"):
+            self.rebuild_playlist_grid()  # syncs into the library itself
+        else:
+            self._sync_user_playlists_into_library()
+        key = self._playlist_key(playlist_id)
+        if self.browsing_album_key == key:
+            self.display_album_tracks_by_key(self.browsing_album_key)
+        self._refresh_playlist_detail_if_open(key)
 
     def _sync_user_playlists_into_library(self):
         # Mirrors every saved playlist into album_tracks/album_display_meta
@@ -5413,9 +5286,7 @@ class AdaptiveMusicPlayer(QMainWindow):
             "track_paths": list(initial_track_paths) if initial_track_paths else [],
             "created_ts": int(time.time()),
         }
-        self._save_user_playlists()
-        self._sync_user_playlists_into_library()
-        self.rebuild_playlist_grid()
+        self._on_playlist_changed(playlist_id)
         return playlist_id
 
     def prompt_new_playlist(self, initial_track_paths: Optional[list] = None):
@@ -5451,14 +5322,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         if not new_name:
             return
         record["name"] = new_name
-        self._save_user_playlists()
-        self._sync_user_playlists_into_library()
-        self.rebuild_playlist_grid()
-        # If this playlist happens to be open in the track panel right
-        # now, its heading still shows the old name until refreshed.
-        if self.browsing_album_key == self._playlist_key(playlist_id):
-            self.display_album_tracks_by_key(self.browsing_album_key)
-        self._refresh_playlist_detail_if_open(self._playlist_key(playlist_id))
+        self._on_playlist_changed(playlist_id)  # also refreshes the open heading's name
 
     def prompt_delete_playlist(self, playlist_id: str):
         record = self.user_playlists.get(playlist_id)
@@ -5603,12 +5467,7 @@ class AdaptiveMusicPlayer(QMainWindow):
                 record["track_paths"].append(path)
                 existing.add(path)
                 added += 1
-        self._save_user_playlists()
-        self._sync_user_playlists_into_library()
-        self.rebuild_playlist_grid()
-        if self.browsing_album_key == self._playlist_key(playlist_id):
-            self.display_album_tracks_by_key(self.browsing_album_key)
-        self._refresh_playlist_detail_if_open(self._playlist_key(playlist_id))
+        self._on_playlist_changed(playlist_id)
         if added:
             noun = "track" if added == 1 else "tracks"
             self.status_label.setText(f"Added {added} {noun} to \u201c{record['name']}\u201d")
@@ -5621,12 +5480,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         if not record or not (0 <= row < len(record["track_paths"])):
             return
         del record["track_paths"][row]
-        self._save_user_playlists()
-        self._sync_user_playlists_into_library()
-        self.rebuild_playlist_grid()
-        if self.browsing_album_key == self._playlist_key(playlist_id):
-            self.display_album_tracks_by_key(self.browsing_album_key)
-        self._refresh_playlist_detail_if_open(self._playlist_key(playlist_id))
+        self._on_playlist_changed(playlist_id)
 
     def remove_tracks_from_playlist_at_rows(self, playlist_id: str, rows: list):
         # Batch version of remove_track_from_playlist_at, for the song
@@ -5639,12 +5493,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         for row in sorted(set(rows), reverse=True):
             if 0 <= row < len(record["track_paths"]):
                 del record["track_paths"][row]
-        self._save_user_playlists()
-        self._sync_user_playlists_into_library()
-        self.rebuild_playlist_grid()
-        if self.browsing_album_key == self._playlist_key(playlist_id):
-            self.display_album_tracks_by_key(self.browsing_album_key)
-        self._refresh_playlist_detail_if_open(self._playlist_key(playlist_id))
+        self._on_playlist_changed(playlist_id)
 
     # Custom cover images are re-encoded down to this max dimension before
     # being stored (see set_playlist_cover_image) - a phone photo can
@@ -5684,12 +5533,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         buffer.close()
 
         record["cover_bytes"] = base64.b64encode(image_bytes).decode("ascii")
-        self._save_user_playlists()
-        self._sync_user_playlists_into_library()
-        self.rebuild_playlist_grid()
-        if self.browsing_album_key == self._playlist_key(playlist_id):
-            self.display_album_tracks_by_key(self.browsing_album_key)
-        self._refresh_playlist_detail_if_open(self._playlist_key(playlist_id))
+        self._on_playlist_changed(playlist_id)
         self.status_label.setText(f"Updated cover for \u201c{record['name']}\u201d")
         self.status_label.setVisible(True)
 
@@ -5698,12 +5542,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         if not record or not record.get("cover_bytes"):
             return
         del record["cover_bytes"]
-        self._save_user_playlists()
-        self._sync_user_playlists_into_library()
-        self.rebuild_playlist_grid()
-        if self.browsing_album_key == self._playlist_key(playlist_id):
-            self.display_album_tracks_by_key(self.browsing_album_key)
-        self._refresh_playlist_detail_if_open(self._playlist_key(playlist_id))
+        self._on_playlist_changed(playlist_id)
 
     def refresh_replay_mix(self):
         # Deliberately track-level, not album-level - two favorite tracks
@@ -6312,24 +6151,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         self._add_queue_and_playlist_actions(menu, track_paths)
 
         menu.addSeparator()
-        rename_action = QAction("Rename...", self)
-        rename_action.triggered.connect(lambda checked=False, pid=playlist_id: self.prompt_rename_playlist(pid))
-        menu.addAction(rename_action)
-        cover_action = QAction("Set Cover Image...", self)
-        cover_action.triggered.connect(lambda checked=False, pid=playlist_id: self.set_playlist_cover_image(pid))
-        menu.addAction(cover_action)
-        if self.user_playlists[playlist_id].get("cover_bytes"):
-            remove_cover_action = QAction("Remove Cover Image", self)
-            remove_cover_action.triggered.connect(lambda checked=False, pid=playlist_id: self.clear_playlist_cover_image(pid))
-            menu.addAction(remove_cover_action)
-        menu.addSeparator()
-        export_action = QAction("Export as M3U...", self)
-        export_action.triggered.connect(lambda checked=False, pid=playlist_id: self.export_playlist_as_m3u(pid))
-        menu.addAction(export_action)
-        menu.addSeparator()
-        delete_action = QAction("Delete", self)
-        delete_action.triggered.connect(lambda checked=False, pid=playlist_id: self.prompt_delete_playlist(pid))
-        menu.addAction(delete_action)
+        self._add_playlist_edit_actions(menu, playlist_id)
 
         menu.exec(QCursor.pos())
 
@@ -6545,9 +6367,7 @@ class AdaptiveMusicPlayer(QMainWindow):
 
     # -------------------------------------------------------- Artist photos --
     def _artist_image_cache_dir(self) -> str:
-        data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
-        if not data_dir:
-            data_dir = os.path.expanduser(os.path.join("~", ".cache", APP_NAME))
+        data_dir = app_data_dir()
         # "_v3", not "artist_images" - bumped once already so already-
         # cached photos fetched under the old "just take Deezer's first
         # search result" logic (which is what produced completely wrong
@@ -6585,9 +6405,7 @@ class AdaptiveMusicPlayer(QMainWindow):
 
     # ---------------------------------------------------- Artist bio/stats --
     def _artist_info_cache_path(self, artist_name: str) -> str:
-        data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
-        if not data_dir:
-            data_dir = os.path.expanduser(os.path.join("~", ".cache", APP_NAME))
+        data_dir = app_data_dir()
         cache_dir = os.path.join(data_dir, "artist_info_v1")
         os.makedirs(cache_dir, exist_ok=True)
         digest = hashlib.sha1(artist_name.lower().encode("utf-8")).hexdigest()
@@ -7957,6 +7775,21 @@ class AdaptiveMusicPlayer(QMainWindow):
             return
         self.prompt_rename_playlist(key[len(self.PLAYLIST_KEY_PREFIX):])
 
+    def _add_playlist_edit_actions(self, menu: QMenu, playlist_id: str):
+        # Rename / cover / export / delete - shared by the playlist card's
+        # right-click menu and the playlist page's "..." button.
+        def add(label, slot):
+            menu.addAction(label).triggered.connect(lambda checked=False, pid=playlist_id: slot(pid))
+
+        add("Rename...", self.prompt_rename_playlist)
+        add("Set Cover Image...", self.set_playlist_cover_image)
+        if self.user_playlists[playlist_id].get("cover_bytes"):
+            add("Remove Cover Image", self.clear_playlist_cover_image)
+        menu.addSeparator()
+        add("Export as M3U...", self.export_playlist_as_m3u)
+        menu.addSeparator()
+        add("Delete Playlist", self.prompt_delete_playlist)
+
     def show_playlist_detail_menu(self):
         key = self.playlist_detail_key
         if not key or not key.startswith(self.PLAYLIST_KEY_PREFIX):
@@ -7966,24 +7799,7 @@ class AdaptiveMusicPlayer(QMainWindow):
             return
 
         menu = QMenu(self)
-        rename_action = QAction("Rename...", self)
-        rename_action.triggered.connect(lambda checked=False, pid=playlist_id: self.prompt_rename_playlist(pid))
-        menu.addAction(rename_action)
-        cover_action = QAction("Set Cover Image...", self)
-        cover_action.triggered.connect(lambda checked=False, pid=playlist_id: self.set_playlist_cover_image(pid))
-        menu.addAction(cover_action)
-        if self.user_playlists[playlist_id].get("cover_bytes"):
-            remove_cover_action = QAction("Remove Cover Image", self)
-            remove_cover_action.triggered.connect(lambda checked=False, pid=playlist_id: self.clear_playlist_cover_image(pid))
-            menu.addAction(remove_cover_action)
-        menu.addSeparator()
-        export_action = QAction("Export as M3U...", self)
-        export_action.triggered.connect(lambda checked=False, pid=playlist_id: self.export_playlist_as_m3u(pid))
-        menu.addAction(export_action)
-        menu.addSeparator()
-        delete_action = QAction("Delete Playlist", self)
-        delete_action.triggered.connect(lambda checked=False, pid=playlist_id: self.prompt_delete_playlist(pid))
-        menu.addAction(delete_action)
+        self._add_playlist_edit_actions(menu, playlist_id)
 
         menu.exec(self.playlist_detail_menu_btn.mapToGlobal(QPoint(0, self.playlist_detail_menu_btn.height())))
 
@@ -8875,10 +8691,7 @@ class AdaptiveMusicPlayer(QMainWindow):
                 self.start_scan(last_folder)
 
     def _library_cache_path(self) -> str:
-        cache_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
-        if not cache_dir:
-            cache_dir = os.path.expanduser(os.path.join("~", ".cache", APP_NAME))
-        os.makedirs(cache_dir, exist_ok=True)
+        cache_dir = app_data_dir()
         return os.path.join(cache_dir, "library_cache.json")
 
     def _load_library_cache(self, folder: str) -> Optional[dict]:
@@ -10455,15 +10268,12 @@ class AdaptiveMusicPlayer(QMainWindow):
         sk = str(self.settings.value("lfm_sk", "")).strip()
         scrobble_enabled = self.settings.value("lfm_scrobble_enabled", "true") == "true"
 
-        if not api_key or not secret or secret == "PUT_YOUR_LASTFM_API_SECRET_HERE" or not sk or not scrobble_enabled:
+        if not api_key or not secret or not sk or not scrobble_enabled:
             return None
         return api_key, sk, secret
 
     def send_now_playing_update(self, artist: str, track: str, album: str):
         """Tell Last.fm a track has started playing. Does NOT count as a scrobble."""
-        if hasattr(self, 'scrobble_timer') and self.scrobble_timer is not None:
-            self.scrobble_timer.stop()
-
         creds = self._get_lastfm_credentials()
         if creds is None:
             return
@@ -10479,7 +10289,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         if album:
             np_params["album"] = album
 
-        np_worker = LastfmWorker("nowplaying", np_params, secret)
+        np_worker = LastfmWorker("nowplaying", np_params)
         np_worker.task_finished.connect(
             lambda success, msg: self.log_lastfm_response(
                 "Last.fm: Now Playing registered!" if success else f"Last.fm NP Error: {msg}"
@@ -10511,7 +10321,7 @@ class AdaptiveMusicPlayer(QMainWindow):
             scrobble_params["album"] = album
 
         entry = {"artist": artist, "track": track, "album": album or "", "timestamp": int(ts)}
-        scrobble_worker = LastfmWorker("scrobble", scrobble_params, secret)
+        scrobble_worker = LastfmWorker("scrobble", scrobble_params)
         # Remembered until the answer comes back, so quitting (or being
         # offline and quitting before the request times out) saves it to
         # the pending queue instead of losing it - see closeEvent.
@@ -10575,10 +10385,7 @@ class AdaptiveMusicPlayer(QMainWindow):
     PENDING_SCROBBLE_MAX_AGE_S = 14 * 24 * 3600
 
     def _pending_scrobbles_path(self) -> str:
-        data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
-        if not data_dir:
-            data_dir = os.path.expanduser(os.path.join("~", ".cache", APP_NAME))
-        os.makedirs(data_dir, exist_ok=True)
+        data_dir = app_data_dir()
         return os.path.join(data_dir, "pending_scrobbles.json")
 
     def _load_pending_scrobbles(self) -> list:
@@ -10623,7 +10430,7 @@ class AdaptiveMusicPlayer(QMainWindow):
             if s.get("album"):
                 params[f"album[{i}]"] = s["album"]
 
-        worker = LastfmWorker("scrobble", params, secret)
+        worker = LastfmWorker("scrobble", params)
 
         def _done(success, msg, w=worker, sent=batch):
             self._scrobble_flush_in_flight = False
@@ -10644,10 +10451,6 @@ class AdaptiveMusicPlayer(QMainWindow):
         self.lfm_async_threads.append(worker)
         worker.start()
 
-    def dispatch_scrobble_submission(self):
-        # Kept as an empty stub to ensure external hooks don't break
-        pass
-
     def log_lastfm_response(self, msg: str):
         self.status_label.setText(msg)
         self.status_label.setVisible(True)
@@ -10667,10 +10470,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         # time for as long as the app is used, and appending a line is
         # far cheaper than rewriting a growing file from scratch on every
         # single play.
-        data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
-        if not data_dir:
-            data_dir = os.path.expanduser(os.path.join("~", ".cache", APP_NAME))
-        os.makedirs(data_dir, exist_ok=True)
+        data_dir = app_data_dir()
         return os.path.join(data_dir, "play_history.jsonl")
 
     def _listening_time_path(self) -> str:
@@ -10678,10 +10478,7 @@ class AdaptiveMusicPlayer(QMainWindow):
         # a compact single JSON object (path -> cumulative ms) rather
         # than an append-only log, since this repeatedly updates the
         # same handful of keys instead of growing indefinitely.
-        data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
-        if not data_dir:
-            data_dir = os.path.expanduser(os.path.join("~", ".cache", APP_NAME))
-        os.makedirs(data_dir, exist_ok=True)
+        data_dir = app_data_dir()
         return os.path.join(data_dir, "listening_time.json")
 
     def _load_listening_time(self) -> dict:
@@ -11684,9 +11481,9 @@ class AdaptiveMusicPlayer(QMainWindow):
         player_self = self
 
         class Handler(http.server.SimpleHTTPRequestHandler):
-            # Only ever serves the single track currently being cast, via
-            # an unguessable per-track token in the URL (see
-            # cast_current_track). This server listens on the whole LAN,
+            # Only serves songs from the cast queue (current, next, previous
+            # and the last ~30 queued), each via an unguessable per-song
+            # token in the URL (see cast_current_track). This server listens on the whole LAN,
             # so it must never map URLs onto the real filesystem -
             # anything else on the network could otherwise browse and
             # download any file this user can read.
@@ -12457,8 +12254,6 @@ class AdaptiveMusicPlayer(QMainWindow):
             if HAS_DBUS_PYTHON:
                 self._mpris_position_timer.stop()
                 self._mpris_push_position()  # freeze the cache at the exact pause point
-            if hasattr(self, "scrobble_timer") and self.scrobble_timer is not None:
-                self.scrobble_timer.stop()
             self.resume_save_timer.stop()
             self._save_resume_state()  # freeze the resume point too, exactly like MPRIS above
             if (self.chromecast_device and self.cast_media_controller and self._cast_loaded_path is not None
@@ -12476,8 +12271,6 @@ class AdaptiveMusicPlayer(QMainWindow):
                 self.send_now_playing_update(*pending_np)
             if HAS_DBUS_PYTHON:
                 self._mpris_position_timer.start()
-            if hasattr(self, "scrobble_timer") and self.scrobble_timer is not None:
-                self.scrobble_timer.start(30000)
             self.resume_save_timer.start()
             if self.chromecast_device and self.cast_media_controller and not self._suppress_cast_commands:
                 current_path = (
