@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import QFileDialog
 from typing import Optional
 from roplayer_app.common import (
     app_data_dir,
+    decode_image,
     natural_sort_key,
     read_track_info,
     read_track_tags,
@@ -35,7 +36,7 @@ def shrink_cover_bytes(data: bytes, max_px: int = CACHED_COVER_MAX_PX) -> bytes:
     size = QImageReader(buffer).size()  # reads just the header, no decoding
     if size.isValid() and max(size.width(), size.height()) <= max_px:
         return data
-    image = QImage.fromData(data)
+    image = decode_image(data, fill_px=max_px)
     if image.isNull() or max(image.width(), image.height()) <= max_px:
         return data
     image = image.scaled(max_px, max_px, Qt.AspectRatioMode.KeepAspectRatio,
@@ -349,6 +350,11 @@ class LibraryMixin:
                 cover_name = None
                 if cover_bytes:
                     small = shrink_cover_bytes(cover_bytes)
+                    # Keep the small one in memory too: it's all any view
+                    # needs, it's what a cached launch loads anyway, and a
+                    # fresh scan otherwise held every album's original
+                    # (up to several MB each) until the next restart.
+                    record["cover_bytes"] = small
                     cover_name = hashlib.sha1(small).hexdigest()
                     cover_path = os.path.join(covers_dir, cover_name)
                     if not os.path.exists(cover_path):

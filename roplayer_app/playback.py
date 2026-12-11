@@ -11,7 +11,7 @@ from PyQt6.QtCore import (
     Qt,
 )
 from PyQt6.QtMultimedia import QMediaPlayer
-from PyQt6.QtWidgets import QLabel
+from PyQt6.QtWidgets import QLabel, QStyle
 from roplayer_app.common import (
     HAS_DBUS_PYTHON,
     format_time,
@@ -717,18 +717,62 @@ class PlaybackMixin:
 
     # ------------------------------------------------------------ Timeline --
     def update_timeline_position(self, position: int):
-        if not self.user_is_dragging_slider:
-            self.timeline_slider.setValue(position)
-        self.time_elapsed_lbl.setText(format_time(position))
-        # Seek bar/time label always reflect true local position; only the
-        # lyric view gets the Chromecast delay compensation applied.
-        self.sync_lyrics_scroll(self._lyric_sync_position(position))
+        # Fires ~20 times a second while playing. The on-screen parts are
+        # skipped while the window is hidden (see _refresh_timeline_ui and
+        # window_is_hidden) - the listening-time/play-log/scrobble work
+        # below must keep running either way.
+        if not self.window_is_hidden():
+            self._refresh_timeline_ui(position)
         # Accumulation first - _maybe_log_play now checks
         # _current_track_elapsed_listened_ms, which this tick is what
         # actually updates.
         self._accumulate_listening_time(position)
         self._maybe_log_play()
         self._maybe_scrobble()
+
+    def _refresh_timeline_ui(self, position: int, force: bool = False):
+        # Moving the slider repaints the whole player bar (its background
+        # is see-through, so everything behind and beside it is redrawn
+        # too), so it's only moved when its handle would land on a
+        # different pixel - on a wide window a 4-minute song moves the
+        # handle one pixel every ~140ms, not every 50ms tick. Looks
+        # identical, roughly a third of the redraws. setText already
+        # ignores an unchanged string (the label only changes once a
+        # second).
+        slider = self.timeline_slider
+        if not self.user_is_dragging_slider:
+            span = max(1, slider.width())
+            low, high = slider.minimum(), slider.maximum()
+            if force or high <= low or (
+                    QStyle.sliderPositionFromValue(low, high, position, span)
+                    != QStyle.sliderPositionFromValue(low, high, slider.value(), span)):
+                slider.setValue(position)
+        self.time_elapsed_lbl.setText(format_time(position))
+        # Seek bar/time label always reflect true local position; only the
+        # lyric view gets the Chromecast delay compensation applied.
+        self.sync_lyrics_scroll(self._lyric_sync_position(position))
+
+    def window_is_hidden(self) -> bool:
+        # True while nobody can see the window: minimized, hidden, or (on
+        # Wayland, where Qt often can't tell it's minimized) not exposed -
+        # KDE/GNOME also report this for a window on another virtual
+        # desktop. Drawing work is skipped then; the music keeps playing.
+        if not self.isVisible() or self.isMinimized():
+            return True
+        handle = self.windowHandle()
+        return handle is not None and not handle.isExposed()
+
+    def _on_window_unhidden(self):
+        # Catch the on-screen parts up the moment the window is seen again
+        # - otherwise a song that was paused (or changed) while hidden
+        # would show a stale timeline until the next position tick, which
+        # never comes while paused.
+        if self.window_is_hidden():
+            return
+        self._refresh_timeline_ui(self.player.position(), force=True)
+        if self.artist_filter_name and self.artist_detail_stats_card.isVisible():
+            self.artist_detail_time_value.set_duration_ms(
+                self._artist_live_listening_baseline_ms + self._artist_live_listening_delta_ms, animate=False)
 
     def _accumulate_listening_time(self, position_ms: int):
         # Tracks genuine elapsed listening time per track, live and
@@ -796,6 +840,8 @@ class PlaybackMixin:
             self._refresh_artist_your_stats(self.artist_filter_name, animate=False)
             return
         self._artist_live_listening_delta_ms += delta_ms
+        if self.window_is_hidden():
+            return  # counted above; shown when the window comes back (_on_window_unhidden)
         total_ms = self._artist_live_listening_baseline_ms + self._artist_live_listening_delta_ms
         self.artist_detail_time_value.set_duration_ms(total_ms, animate=True)
 

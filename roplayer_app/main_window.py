@@ -2543,6 +2543,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange:
             self._update_size_grip_visibility()
+            QTimer.singleShot(0, self._on_window_unhidden)
 
     # -------------------------------------------------------- Drag & drop --
     def dragEnterEvent(self, event):
@@ -2671,6 +2672,12 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self.setGeometry(geo)
 
     def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Expose and obj is self.windowHandle():
+            # Shown again after being minimized/covered (Wayland reports
+            # this as exposure, not a window state change) - catch the
+            # timeline etc. up. Deferred so isExposed() is settled.
+            QTimer.singleShot(0, self._on_window_unhidden)
+            return False
         if event.type() == QEvent.Type.MouseMove:
             global_pos = event.globalPosition().toPoint()
             if self._resize_active_edges:

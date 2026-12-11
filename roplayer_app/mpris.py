@@ -12,7 +12,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import QImage
 from typing import Optional
-from roplayer_app.common import APP_NAME, HAS_DBUS_PYTHON
+from roplayer_app.common import APP_NAME, HAS_DBUS_PYTHON, decode_image
 
 try:
     import dbus
@@ -365,8 +365,8 @@ class MprisMixin:
                     # QImage, unlike QPixmap, is documented as safe to use
                     # off the GUI thread - no platform-native backing store
                     # to worry about, just pixel data.
-                    image = QImage()
-                    if not image.loadFromData(cover_bytes):
+                    image = decode_image(cover_bytes, fill_px=self._MPRIS_ART_MAX_DIMENSION)
+                    if image.isNull():
                         return
                     if (image.width() > self._MPRIS_ART_MAX_DIMENSION
                             or image.height() > self._MPRIS_ART_MAX_DIMENSION):

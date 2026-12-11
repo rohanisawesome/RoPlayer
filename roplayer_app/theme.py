@@ -16,7 +16,7 @@ from PyQt6.QtGui import (
     QPixmap,
 )
 from typing import Optional
-from roplayer_app.common import ARTIST_DETAIL_PHOTO_SIZE, COVER_SIZE, UI_FONT_FAMILIES
+from roplayer_app.common import ARTIST_DETAIL_PHOTO_SIZE, COVER_SIZE, UI_FONT_FAMILIES, decode_image
 
 
 class ThemeMixin:
@@ -39,13 +39,14 @@ class ThemeMixin:
         # index isn't actually changing (so FadingStackedWidget's own
         # crossfade never kicks in) but the visible content very much is.
         #
-        # Skipped whenever the window isn't visible yet (grabbing it
-        # would just capture blank/garbage pixels) and while a fade's
+        # Skipped whenever the window isn't visible (not shown yet -
+        # grabbing it would just capture blank/garbage pixels - or
+        # minimized/hidden) and while a fade's
         # already mid-flight (a rapid track skip, or clicking around
         # quickly) rather than stacking one snapshot on top of another
         # mid-transition.
-        if not self.isVisible():
-            return
+        if self.window_is_hidden():
+            return  # nobody would see it - and grab() is a full-window redraw
         if self._theme_fade_anim is not None and self._theme_fade_anim.state() == QPropertyAnimation.State.Running:
             return
 
@@ -599,9 +600,9 @@ class ThemeMixin:
 
     def cover_bytes_to_pixmap(self, cover_bytes: Optional[bytes], size: int = COVER_SIZE, radius: int = 8) -> QPixmap:
         if cover_bytes:
-            pixmap = QPixmap()
-            if pixmap.loadFromData(cover_bytes):
-                square = pixmap.scaled(
+            image = decode_image(cover_bytes, fill_px=size)
+            if not image.isNull():
+                square = QPixmap.fromImage(image).scaled(
                     size, size,
                     Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                     Qt.TransformationMode.SmoothTransformation,

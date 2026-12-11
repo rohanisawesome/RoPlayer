@@ -33,6 +33,7 @@ from roplayer_app.common import (
     COVER_SIZE,
     UI_FONT_FAMILIES,
     app_data_dir,
+    decode_image,
     format_stat_count,
     normalize_track_title,
     primary_artist_name,
@@ -780,9 +781,9 @@ class ArtistsMixin:
 
     def artist_image_bytes_to_pixmap(self, image_bytes: Optional[bytes], name: str, size: int = COVER_SIZE) -> QPixmap:
         if image_bytes:
-            pixmap = QPixmap()
-            if pixmap.loadFromData(image_bytes):
-                square = pixmap.scaled(
+            image = decode_image(image_bytes, fill_px=size)
+            if not image.isNull():
+                square = QPixmap.fromImage(image).scaled(
                     size, size,
                     Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                     Qt.TransformationMode.SmoothTransformation,

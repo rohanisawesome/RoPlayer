@@ -2,7 +2,8 @@
 import json
 import os
 import re
-from PyQt6.QtCore import QSize, QStandardPaths
+from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QSize, QStandardPaths
+from PyQt6.QtGui import QImage, QImageReader
 from mutagen import File as MutagenFile
 from typing import Optional
 
@@ -75,7 +76,7 @@ ARTIST_STATS_MAX_AGE_SECONDS = 1 * 86400
 ARTIST_BIO_MAX_AGE_SECONDS = 90 * 86400
 ORG_NAME = "RoPlayer"
 APP_NAME = "RoPlayer"
-APP_VERSION = "1.2.9"
+APP_VERSION = "1.2.10"
 APP_REPO_URL = "https://github.com/rohanisawesome/RoPlayer"
 USER_AGENT = f"RoPlayer/{APP_VERSION} (+{APP_REPO_URL})"
 
@@ -254,6 +255,27 @@ def normalize_track_title(title: str) -> str:
         return ""
     stripped = re.sub(r"\(.*?\)|\[.*?\]", "", title.lower())
     return _TRACK_TITLE_NORMALIZE_RE.sub("", stripped)
+
+def decode_image(data: bytes, fill_px: int = 0) -> QImage:
+    """Decodes image bytes (a null QImage if they can't be read). With
+    fill_px, a big image is decoded straight at a smaller size - its short
+    side still at least 2 x fill_px, so the caller's own smooth scale down
+    to fill_px stays just as sharp. Some songs carry 4000x4000 covers:
+    that's 64 MB once decoded at full size, ~1 MB this way, and the JPEG
+    decoder skips most of the work too."""
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+    reader = QImageReader(buffer)
+    size = reader.size()  # header only, no decoding yet
+    if fill_px > 0 and size.isValid():
+        short_side = min(size.width(), size.height())
+        if short_side > 2 * fill_px:
+            factor = 2 * fill_px / short_side
+            reader.setScaledSize(QSize(max(1, round(size.width() * factor)),
+                                       max(1, round(size.height() * factor))))
+    return reader.read()
+
 
 def app_data_dir() -> str:
     # Where RoPlayer keeps its own data (play history, caches, scrobble
