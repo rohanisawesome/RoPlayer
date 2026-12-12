@@ -2,10 +2,13 @@
 import hashlib
 import json
 import os
+import random
 import shutil
 import time
-from PyQt6.QtCore import QRect, Qt
+from PyQt6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QSize, Qt, QTimer
 from PyQt6.QtGui import (
+    QAction,
+    QActionGroup,
     QColor,
     QFont,
     QLinearGradient,
@@ -15,14 +18,18 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QFrame,
+    QGraphicsOpacityEffect,
+    QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMenu,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
 from typing import Optional
-from roplayer_app.cards import AlbumCardWidget, TopSongRow
+from roplayer_app.cards import AlbumCardWidget, SimilarArtistBubble, TopSongRow
 from roplayer_app.common import (
     ARTIST_BIO_MAX_AGE_SECONDS,
     ARTIST_CARD_SIZE,
@@ -38,24 +45,85 @@ from roplayer_app.common import (
     normalize_track_title,
     primary_artist_name,
 )
-from roplayer_app.lastfm import ArtistImageFetcher, ArtistInfoFetcher
-from roplayer_app.widgets import AutoHeightIconGrid, CenteredGridColumnWidget, ControlledScrollArea
+from roplayer_app.lastfm import ArtistExtrasFetcher, ArtistImageFetcher, ArtistInfoFetcher
+from roplayer_app.widgets import AutoHeightIconGrid, CenteredGridColumnWidget, ControlledScrollArea, LetterJumpBar
+
+
+def _ago_text(ts: int) -> str:
+    # "today", "yesterday", "5 days ago", "3 weeks ago", "2 months ago"...
+    if not ts:
+        return ""
+    days = int((time.time() - ts) // 86400)
+    if days <= 0:
+        return "today"
+    if days == 1:
+        return "yesterday"
+    if days < 14:
+        return f"{days} days ago"
+    if days < 60:
+        return f"{days // 7} weeks ago"
+    if days < 365:
+        return f"{days // 30} months ago"
+    years = days // 365
+    return "over a year ago" if years == 1 else f"{years} years ago"
+
+
+def _plays_text(n: int) -> str:
+    return f"{n} play{'s' if n != 1 else ''}"
+
+
+# Tags Last.fm users add that aren't a genre - not worth a chip.
+_SKIP_TAGS = {"seen live", "favorites", "favourite", "favorite", "my favorite", "love", "awesome", "spotify"}
 
 
 class ArtistsMixin:
     # Part of AdaptiveMusicPlayer (see main_window.py) - split out by
     # feature. `self` is always the main window.
 
+    ARTIST_SORT_MODES = ("name", "plays", "recent", "added")
+    ARTIST_SORT_LABELS = {
+        "name": "A\u2013Z",
+        "plays": "Most played",
+        "recent": "Recently played",
+        "added": "Recently added",
+    }
+    # (shelf id, heading) for the rows above the full artist grid - see
+    # refresh_artist_shelves for what goes in each.
+    ARTIST_SHELVES = (
+        ("top_month", "Your Top Artists This Month"),
+        ("recent", "Recently Played"),
+        ("forgotten", "Haven't Heard in a While"),
+    )
+
     def _build_artists_view(self) -> QWidget:
         page = QWidget()
         page.setObjectName("ArtistsPage")
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(10)
+        page_layout = QHBoxLayout(page)
+        page_layout.setContentsMargins(24, 20, 8, 20)
+        page_layout.setSpacing(6)
 
+        column = QWidget(page)
+        layout = QVBoxLayout(column)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        page_layout.addWidget(column, 1)
+
+        heading_row = QHBoxLayout()
         heading = QLabel("Artists", page)
         heading.setObjectName("ArtistsHeading")
-        layout.addWidget(heading)
+        heading_row.addWidget(heading)
+        heading_row.addStretch(1)
+        self.artist_sort_mode = self.settings.value("artist_sort_mode", "name")
+        if self.artist_sort_mode not in self.ARTIST_SORT_MODES:
+            self.artist_sort_mode = "name"
+        self.artist_sort_btn = QPushButton("", page)
+        self.artist_sort_btn.setObjectName("PlaylistSortButton")  # same look as the other sort buttons
+        self.artist_sort_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.artist_sort_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.artist_sort_btn.clicked.connect(self._show_artist_sort_menu)
+        heading_row.addWidget(self.artist_sort_btn, alignment=Qt.AlignmentFlag.AlignTop)
+        self._update_artist_sort_button_text()
+        layout.addLayout(heading_row)
 
         # Shown instead of the grid when the library has no albums yet
         # (matches home_empty_label's role on the Home page) - the grid
@@ -98,9 +166,32 @@ class ArtistsMixin:
         # doesn't reintroduce the nested-scroll-area wheel issue
         # CenteredColumnWidget's sibling comment below describes.
         scroll_content = CenteredGridColumnWidget(cell_width=ARTIST_GRID_SIZE.width(), spacing=12)
+        self.artists_scroll_content = scroll_content
         scroll_layout = QVBoxLayout(scroll_content)
         scroll_layout.setContentsMargins(0, 0, 0, 0)
-        scroll_layout.addWidget(self.artist_grid)
+        scroll_layout.setSpacing(22)
+
+        # Shelves built from your own listening - the same heading +
+        # paging-arrows strip Home uses, just holding artist tiles.
+        self.artist_shelves = {}
+        for shelf_id, title in self.ARTIST_SHELVES:
+            container, grid = self._build_home_shelf(title)
+            grid.setGridSize(ARTIST_GRID_SIZE)
+            grid.setFixedHeight(ARTIST_GRID_SIZE.height() + 6)
+            container.setVisible(False)
+            scroll_layout.addWidget(container)
+            self.artist_shelves[shelf_id] = (container, grid)
+
+        self.artists_all_heading = QLabel("All Artists", scroll_content)
+        self.artists_all_heading.setObjectName("HomeShelfHeading")
+        self.artists_all_heading.setVisible(False)
+        grid_block = QWidget(scroll_content)
+        grid_block_layout = QVBoxLayout(grid_block)
+        grid_block_layout.setContentsMargins(0, 0, 0, 0)
+        grid_block_layout.setSpacing(4)
+        grid_block_layout.addWidget(self.artists_all_heading)
+        grid_block_layout.addWidget(self.artist_grid)
+        scroll_layout.addWidget(grid_block)
         # Same top-anchoring fix as _build_album_panel's scroll_layout -
         # see the comment there for why this is needed at all.
         scroll_layout.addStretch(1)
@@ -120,8 +211,17 @@ class ArtistsMixin:
         # _build_album_panel does for album_grid) is what lets that
         # bubbling actually reach here.
         scroll_area.setWidget(scroll_content)
+        self.artists_scroll_area = scroll_area
         layout.addWidget(scroll_area)
 
+        # A-Z jump bar down the right edge (only in A-Z order).
+        self.artist_letter_bar = LetterJumpBar(page)
+        self.artist_letter_bar.letterClicked.connect(self._jump_to_artist_letter)
+        page_layout.addWidget(self.artist_letter_bar)
+
+        self._artist_grid_order = []
+        self._artist_ring_cards = []
+        self._artist_entrance_anims = []
         return page
 
     def _artist_groups(self) -> list:
@@ -145,35 +245,273 @@ class ArtistsMixin:
             bucket["album_keys"].append(key)
         return sorted(groups.values(), key=lambda g: g["name"].lower())
 
+    def _artist_letter(self, name: str) -> str:
+        first = name.strip()[:1].upper()
+        return first if "A" <= first <= "Z" else "#"
+
+    def _sorted_artist_groups(self) -> list:
+        # _artist_groups() in the order the sort button asks for. Each
+        # group also gets its play numbers attached ("plays", "last_ts").
+        groups = self._artist_groups()
+        summary = self.get_artist_play_summary()
+        for g in groups:
+            entry = summary.get(g["name"].lower(), {})
+            g["plays"] = entry.get("plays", 0)
+            g["plays_30d"] = entry.get("plays_30d", 0)
+            g["last_ts"] = entry.get("last_ts", 0)
+            g["added_ts"] = max(
+                (self.album_display_meta.get(k, {}).get("added_ts", 0) or 0 for k in g["album_keys"]), default=0
+            )
+        mode = self.artist_sort_mode
+        if mode == "plays":
+            groups.sort(key=lambda g: g["plays"], reverse=True)
+        elif mode == "recent":
+            groups.sort(key=lambda g: g["last_ts"], reverse=True)
+        elif mode == "added":
+            groups.sort(key=lambda g: g["added_ts"], reverse=True)
+        return groups  # already A-Z otherwise (stable sort keeps A-Z within ties)
+
+    def _artist_grid_subtitle(self, group: dict) -> str:
+        album_count = len(group["album_keys"])
+        text = f"{album_count} album{'s' if album_count != 1 else ''}"
+        if self.artist_sort_mode == "recent" and group.get("last_ts"):
+            return f"{text} \u00b7 {_ago_text(group['last_ts'])}"
+        if group.get("plays"):
+            text += f" \u00b7 {_plays_text(group['plays'])}"
+        return text
+
+    def _make_artist_card(self, name: str, subtitle: str, target_grid) -> AlbumCardWidget:
+        # Prefer an already-cached real photo (from a previous fetch) so
+        # a returning artist doesn't flash the placeholder avatar before
+        # the network catches up - only artists that come up empty here
+        # get queued in _kick_off_artist_image_fetch.
+        image_bytes = self._load_cached_artist_image(name)
+        pixmap = self.artist_image_bytes_to_pixmap(image_bytes, name, size=ARTIST_COVER_SIZE)
+        item = QListWidgetItem()
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        item.setSizeHint(ARTIST_CARD_SIZE)
+        target_grid.addItem(item)
+        card = AlbumCardWidget(pixmap, name, subtitle, card_size=ARTIST_CARD_SIZE)
+        card.mode = "artist"
+        card.album_key = name  # repurposed here as "which artist this tile is" - see _on_artist_image_fetched
+        card.clicked.connect(lambda n=name: self.handle_artist_card_clicked(n))
+        target_grid.setItemWidget(item, card)
+        return card
+
     def refresh_artist_grid(self):
         if not hasattr(self, "artist_grid"):
             return
         self.artist_grid.clear()
-        groups = self._artist_groups()
+        self._artist_ring_cards = []
+        groups = self._sorted_artist_groups()
         self.artists_empty_label.setVisible(not groups)
         for group in groups:
-            name = group["name"]
-            album_count = len(group["album_keys"])
-            subtitle = f"{album_count} album{'s' if album_count != 1 else ''}"
-            # Prefer an already-cached real photo (from a previous
-            # fetch) so a returning artist doesn't flash the placeholder
-            # avatar before the network catches up - only artists that
-            # come up empty here get queued in _kick_off_artist_image_fetch.
-            image_bytes = self._load_cached_artist_image(name)
-            pixmap = self.artist_image_bytes_to_pixmap(image_bytes, name, size=ARTIST_COVER_SIZE)
-
-            item = QListWidgetItem()
-            item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            item.setSizeHint(ARTIST_CARD_SIZE)
-            self.artist_grid.addItem(item)
-
-            card = AlbumCardWidget(pixmap, name, subtitle, card_size=ARTIST_CARD_SIZE)
-            card.mode = "artist"
-            card.album_key = name  # repurposed here as "which artist this tile is" - see _on_artist_image_fetched
-            card.clicked.connect(lambda n=name: self.handle_artist_card_clicked(n))
-            self.artist_grid.setItemWidget(item, card)
+            self._make_artist_card(group["name"], self._artist_grid_subtitle(group), self.artist_grid)
+        self._artist_grid_order = [g["name"] for g in groups]
         self.artist_grid.update_height()
+        self.artist_letter_bar.set_available({self._artist_letter(g["name"]) for g in groups})
+        self.artist_letter_bar.setVisible(self.artist_sort_mode == "name" and len(groups) > 20)
+        self.refresh_artist_shelves(groups)
+        self._refresh_artist_now_playing_rings(force=True)
         self._kick_off_artist_image_fetch(groups)
+
+    def refresh_artist_shelves(self, groups: Optional[list] = None):
+        # Fills the rows above the grid from your own play history:
+        #   top_month - most plays in the last 30 days
+        #   recent    - most recently played
+        #   forgotten - played a lot before, but nothing for 45+ days
+        if not hasattr(self, "artist_shelves"):
+            return
+        if groups is None:
+            groups = self._sorted_artist_groups()
+        now = time.time()
+        # "Various Artists" & co. are compilations, not someone to feature.
+        groups = [g for g in groups if g["name"].strip().lower() not in ArtistImageFetcher.SKIP_NAMES]
+        top_month = sorted((g for g in groups if g["plays_30d"] > 0), key=lambda g: g["plays_30d"], reverse=True)
+        recent = sorted((g for g in groups if g["last_ts"]), key=lambda g: g["last_ts"], reverse=True)
+        forgotten = sorted(
+            (g for g in groups if g["plays"] >= 10 and g["last_ts"] and now - g["last_ts"] > 45 * 86400),
+            key=lambda g: g["plays"], reverse=True,
+        )
+        contents = {
+            "top_month": [(g, f"{_plays_text(g['plays_30d'])} this month") for g in top_month[:12]],
+            "recent": [(g, f"Played {_ago_text(g['last_ts'])}") for g in recent[:12]],
+            "forgotten": [(g, f"Last played {_ago_text(g['last_ts'])}") for g in forgotten[:12]],
+        }
+        any_shelf = False
+        for shelf_id, (container, grid) in self.artist_shelves.items():
+            entries = contents.get(shelf_id, [])
+            # A shelf with only one or two artists looks broken, not alive.
+            show = len(entries) >= 3
+            grid.clear()
+            if show:
+                for group, subtitle in entries:
+                    self._make_artist_card(group["name"], subtitle, grid)
+                grid.horizontalScrollBar().setValue(0)
+            container.setVisible(show)
+            any_shelf = any_shelf or show
+        # "All Artists" heading only needed when there's something above
+        # the grid to separate it from.
+        self.artists_all_heading.setVisible(any_shelf)
+
+    def on_artists_tab_shown(self):
+        # Called every time the Artists tab is opened. The grid itself is
+        # only rebuilt when its order actually changed (cheap otherwise):
+        # the play numbers under each name and the shelves are refreshed.
+        if not hasattr(self, "artist_grid"):
+            return
+        groups = self._sorted_artist_groups()
+        if [g["name"] for g in groups] != self._artist_grid_order:
+            self.refresh_artist_grid()
+        else:
+            by_name = {g["name"]: g for g in groups}
+            for i in range(self.artist_grid.count()):
+                card = self.artist_grid.itemWidget(self.artist_grid.item(i))
+                if isinstance(card, AlbumCardWidget) and card.album_key in by_name:
+                    self._set_card_subtitle(card, self._artist_grid_subtitle(by_name[card.album_key]))
+            self.refresh_artist_shelves(groups)
+            self._refresh_artist_now_playing_rings(force=True)
+        self._play_artists_entrance()
+
+    def _set_card_subtitle(self, card: AlbumCardWidget, text: str):
+        label = card.artist_lbl
+        label.setText(label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, label.width()))
+
+    def _all_artist_card_grids(self) -> list:
+        grids = [self.artist_grid]
+        grids.extend(grid for _c, grid in getattr(self, "artist_shelves", {}).values())
+        return grids
+
+    def _playing_artist_norm(self) -> Optional[str]:
+        if not (0 <= self.current_track_index < len(self.active_playing_tracks)):
+            return None
+        path = self.active_playing_tracks[self.current_track_index]
+        album_key = self.track_to_album_key.get(path)
+        meta = self.album_display_meta.get(album_key) if album_key else None
+        if not meta:
+            return None
+        return primary_artist_name(meta["artist"]).lower()
+
+    def _refresh_artist_now_playing_rings(self, force: bool = False):
+        # Puts the glowing ring on every tile (grid + shelves) of the
+        # artist whose song is playing right now, and takes it off all
+        # the others.
+        if not hasattr(self, "artist_grid"):
+            return
+        norm = self._playing_artist_norm()
+        if not force and norm == getattr(self, "_artist_ring_norm", None):
+            return
+        self._artist_ring_norm = norm
+        lit = []
+        for grid in self._all_artist_card_grids():
+            for i in range(grid.count()):
+                card = grid.itemWidget(grid.item(i))
+                if not isinstance(card, AlbumCardWidget) or card.mode != "artist":
+                    continue
+                is_match = norm is not None and card.album_key.lower() == norm
+                if is_match:
+                    card.set_accent(self._current_accent)
+                    lit.append(card)
+                card.set_now_playing(is_match)
+        self._artist_ring_cards = lit
+
+    def _push_accent_to_artist_rings(self):
+        for card in self._artist_ring_cards:
+            try:
+                card.set_accent(self._current_accent)
+            except RuntimeError:
+                pass  # tile was rebuilt since
+
+    def _play_artists_entrance(self):
+        # Tiles on screen fade in one after another when the tab opens.
+        # Only the ones actually visible - animating hundreds of
+        # off-screen tiles would just waste time.
+        for anim in self._artist_entrance_anims:
+            try:
+                anim.stop()
+            except RuntimeError:
+                pass  # its tile was already rebuilt
+        self._artist_entrance_anims = []
+        viewport = self.artists_scroll_area.viewport()
+        view_rect = QRect(QPoint(0, 0), viewport.size())
+        cards = []
+        for grid in self._all_artist_card_grids():
+            if not grid.isVisibleTo(self.artists_scroll_area):
+                continue
+            for i in range(grid.count()):
+                card = grid.itemWidget(grid.item(i))
+                if card is None:
+                    continue
+                top_left = card.mapTo(viewport, QPoint(0, 0))
+                if view_rect.intersects(QRect(top_left, card.size())):
+                    cards.append(card)
+                if len(cards) >= 40:
+                    break
+        for n, card in enumerate(cards):
+            effect = QGraphicsOpacityEffect(card)
+            effect.setOpacity(0.0)
+            card.setGraphicsEffect(effect)
+            anim = QPropertyAnimation(effect, b"opacity", card)
+            anim.setDuration(260)
+            anim.setStartValue(0.0)
+            anim.setEndValue(1.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.finished.connect(lambda c=card: self._end_card_entrance(c))
+            self._artist_entrance_anims.append(anim)
+            QTimer.singleShot(min(n, 20) * 22, lambda a=anim: self._start_entrance_anim(a))
+
+    def _start_entrance_anim(self, anim):
+        try:
+            anim.start()
+        except RuntimeError:
+            pass  # tile rebuilt before its turn came
+
+    def _end_card_entrance(self, card):
+        try:
+            card.setGraphicsEffect(None)
+            card.update()  # Qt doesn't always repaint a widget once its effect is removed
+        except RuntimeError:
+            pass  # tile was rebuilt mid-animation
+
+    def _jump_to_artist_letter(self, letter: str):
+        for i in range(self.artist_grid.count()):
+            item = self.artist_grid.item(i)
+            card = self.artist_grid.itemWidget(item)
+            if isinstance(card, AlbumCardWidget) and self._artist_letter(card.album_key) == letter:
+                y = card.mapTo(self.artists_scroll_content, QPoint(0, 0)).y()
+                bar = self.artists_scroll_area.verticalScrollBar()
+                anim = QPropertyAnimation(bar, b"value", self)
+                anim.setDuration(320)
+                anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                anim.setStartValue(bar.value())
+                anim.setEndValue(max(0, min(bar.maximum(), y - 8)))
+                anim.start()
+                self._artist_letter_anim = anim
+                return
+
+    def _show_artist_sort_menu(self):
+        menu = QMenu(self)
+        group = QActionGroup(menu)
+        group.setExclusive(True)
+        for mode in self.ARTIST_SORT_MODES:
+            action = QAction(self.ARTIST_SORT_LABELS[mode], menu, checkable=True)
+            action.setChecked(mode == self.artist_sort_mode)
+            action.triggered.connect(lambda checked=False, m=mode: self._set_artist_sort_mode(m))
+            group.addAction(action)
+            menu.addAction(action)
+        menu.exec(self.artist_sort_btn.mapToGlobal(QPoint(0, self.artist_sort_btn.height())))
+
+    def _set_artist_sort_mode(self, mode: str):
+        if mode not in self.ARTIST_SORT_MODES or mode == self.artist_sort_mode:
+            return
+        self.artist_sort_mode = mode
+        self.settings.setValue("artist_sort_mode", mode)
+        self._update_artist_sort_button_text()
+        self.refresh_artist_grid()
+        self._play_artists_entrance()
+
+    def _update_artist_sort_button_text(self):
+        self.artist_sort_btn.setText(f"\u2195  {self.ARTIST_SORT_LABELS[self.artist_sort_mode]}")
 
     def handle_artist_card_clicked(self, artist_name: str):
         self.filter_library_by_artist(artist_name)
@@ -235,7 +573,7 @@ class ArtistsMixin:
             cached_photo, artist_name, size=ARTIST_DETAIL_PHOTO_SIZE
         )
         self.artist_detail_photo.setPixmap(photo_pixmap)
-        self._apply_artist_banner_backdrop(photo_pixmap)
+        self._apply_artist_banner_backdrop(photo_pixmap, cached_photo)
 
         # Blank/hidden rather than "Loading..." placeholders - these
         # populate asynchronously via _on_artist_info_fetched, and a
@@ -246,7 +584,12 @@ class ArtistsMixin:
         self.artist_detail_listeners_label.setText("")
         self.artist_detail_scrobbles_label.setText("")
         self.artist_detail_bio_label.setText("")
+        self.artist_bio_expanded = False
+        self._update_bio_collapse()
         self._render_artist_top_songs([])
+        self._render_artist_tags([])
+        self._render_similar_artists([])
+        self._render_missing_albums(artist_name, [])
 
         cached_info = self._load_cached_artist_info(artist_name)
         if cached_info:
@@ -254,6 +597,9 @@ class ArtistsMixin:
                 artist_name, cached_info.get("bio", ""), cached_info.get("listeners", ""), cached_info.get("playcount", "")
             )
             self._render_artist_top_songs(cached_info.get("top_tracks", []))
+            self._render_artist_tags(cached_info.get("tags", []))
+            self._render_similar_artists(cached_info.get("similar", []))
+            self._render_missing_albums(artist_name, cached_info.get("top_album_candidates", []))
             # The flame badge - whichever album is this artist's fan
             # favorite on Last.fm (see _resolve_fan_favorite_album_key),
             # not anything about this person's own local listening.
@@ -269,11 +615,21 @@ class ArtistsMixin:
                 fetch_top_tracks=top_tracks_needed, fetch_top_albums=top_albums_needed,
             )
 
+        # Similar artists + genre tags: refreshed monthly (they barely change).
+        extras_age = time.time() - (cached_info or {}).get("extras_updated_at", 0)
+        if extras_age > 30 * 86400:
+            self._kick_off_artist_extras_fetch(artist_name)
+
         # This person's own listening with this artist - entirely local,
         # nothing to fetch or wait on, unlike everything above.
         self._refresh_artist_your_stats(artist_name)
 
         self.artist_filter_banner.setVisible(True)
+        self.artist_extras.setVisible(True)
+        # Opening an artist (e.g. from "Fans Also Like" at the bottom of
+        # another artist's page) should start at the top, not mid-page.
+        if hasattr(self, "library_scroll_area"):
+            self.library_scroll_area.verticalScrollBar().setValue(0)
 
     def _refresh_artist_your_stats(self, artist_name: str, animate: bool = False):
         stats = self.get_artist_stats(artist_name)
@@ -283,8 +639,10 @@ class ArtistsMixin:
             # get_artist_stats' docstring on why these two are checked
             # separately rather than just total_plays).
             self.artist_detail_stats_card.setVisible(False)
+            self._render_your_most_played([])
             return
         self.artist_detail_stats_card.setVisible(True)
+        self._render_artist_extra_stats(stats)
         self.artist_detail_plays_value.set_value(str(stats["total_plays"]), animate=animate)
         self.artist_detail_time_value.set_duration_ms(stats["total_listening_ms"], animate=animate)
         if stats["first_played_ts"]:
@@ -510,6 +868,37 @@ class ArtistsMixin:
         self._save_cached_artist_info(artist_name, info)
         if self.artist_filter_name == artist_name:
             self._apply_fan_favorite_badge(artist_name, album_names)
+            self._render_missing_albums(artist_name, album_names)
+
+    def _kick_off_artist_extras_fetch(self, artist_name: str):
+        old = getattr(self, "_artist_extras_fetcher", None)
+        if old is not None:
+            # Same keep-alive rule as the other fetchers: a running QThread
+            # must not lose its last reference.
+            self._retiring_artist_info_fetchers.append(old)
+            old.finished.connect(lambda f=old: self._retiring_artist_info_fetchers.remove(f))
+        fetcher = ArtistExtrasFetcher(artist_name)
+        fetcher.extras_fetched.connect(self._on_artist_extras_fetched)
+        fetcher.finished.connect(lambda f=fetcher: self._on_artist_extras_fetch_finished(f))
+        self._artist_extras_fetcher = fetcher
+        fetcher.start()
+
+    def _on_artist_extras_fetch_finished(self, fetcher):
+        if fetcher is getattr(self, "_artist_extras_fetcher", None):
+            self._artist_extras_fetcher = None
+
+    def _on_artist_extras_fetched(self, artist_name: str, similar, tags):
+        info = self._load_cached_artist_info(artist_name) or {}
+        if similar is not None:
+            info["similar"] = similar
+        if tags is not None:
+            info["tags"] = tags
+        if similar is not None and tags is not None:
+            info["extras_updated_at"] = time.time()  # otherwise retry next visit
+        self._save_cached_artist_info(artist_name, info)
+        if self.artist_filter_name == artist_name:
+            self._render_artist_tags(info.get("tags", []))
+            self._render_similar_artists(info.get("similar", []))
 
     def _on_artist_info_fetch_finished(self, fetcher=None):
         # Only forget the fetcher if it's the *current* one - an older,
@@ -574,6 +963,218 @@ class ArtistsMixin:
             f"{format_stat_count(playcount)} scrobbles" if playcount else ""
         )
         self.artist_detail_bio_label.setText(bio)
+        self._update_bio_collapse()
+
+    # ------------------------------------------------- Artist page extras --
+    BIO_COLLAPSED_LINES = 3
+
+    def _update_bio_collapse(self):
+        # Long bios show 3 lines plus "Read more"; short ones show whole
+        # with no button.
+        label = self.artist_detail_bio_label
+        line_h = label.fontMetrics().lineSpacing()
+        collapsed_h = line_h * self.BIO_COLLAPSED_LINES + 2
+        width = label.width() if label.width() > 50 else 520
+        needs_toggle = bool(label.text()) and label.heightForWidth(width) > collapsed_h + 2
+        self.artist_bio_toggle_btn.setVisible(needs_toggle)
+        if needs_toggle and not self.artist_bio_expanded:
+            label.setMaximumHeight(collapsed_h)
+        else:
+            label.setMaximumHeight(16777215)
+        self.artist_bio_toggle_btn.setText("Show less" if self.artist_bio_expanded else "Read more")
+
+    def _toggle_artist_bio(self):
+        self.artist_bio_expanded = not self.artist_bio_expanded
+        self._update_bio_collapse()
+
+    def _render_artist_tags(self, tags: list):
+        layout = self.artist_tags_layout
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        shown = []
+        for tag in tags:
+            clean = tag.strip().lower()
+            if not clean or clean in _SKIP_TAGS or clean in shown or len(clean) > 24:
+                continue
+            shown.append(clean)
+            if len(shown) >= 4:
+                break
+        for tag in shown:
+            chip = QLabel(tag, self.artist_tags_row)
+            chip.setObjectName("ArtistTagChip")
+            layout.addWidget(chip)
+        layout.addStretch(1)
+        self.artist_tags_row.setVisible(bool(shown))
+
+    def _owned_artist_names(self) -> dict:
+        # lowercase name -> display name, for every artist in the library.
+        return {g["name"].lower(): g["name"] for g in self._artist_groups()}
+
+    def _render_similar_artists(self, names: list):
+        grid = self.artist_similar_grid
+        grid.clear()
+        if not names:
+            self.artist_similar_section.setVisible(False)
+            return
+        owned = self._owned_artist_names()
+        current = (self.artist_filter_name or "").lower()
+        seen = set()
+        mine, others = [], []
+        for name in names:
+            low = name.lower()
+            if low in seen or low == current:
+                continue
+            seen.add(low)
+            if low in owned:
+                mine.append(owned[low])
+            else:
+                others.append(name)
+        # Ones you own first (you can click straight into them), then
+        # fill up with new ones to discover.
+        picks = [(n, True) for n in mine[:12]] + [(n, False) for n in others[:max(0, 12 - len(mine[:12]))]]
+        to_fetch = []
+        for name, is_owned in picks:
+            image_bytes = self._load_cached_artist_image(name)
+            if image_bytes is None and not self._artist_photo_recently_missed(name):
+                to_fetch.append(name)
+            pixmap = self.artist_image_bytes_to_pixmap(image_bytes, name, size=SimilarArtistBubble.PHOTO)
+            bubble = SimilarArtistBubble(pixmap, name, is_owned)
+            if is_owned:
+                bubble.clicked.connect(lambda n=name: self.handle_artist_card_clicked(n))
+            item = QListWidgetItem()
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            item.setSizeHint(bubble.size())
+            grid.addItem(item)
+            grid.setItemWidget(item, bubble)
+        grid.update_height()
+        self.artist_similar_section.setVisible(bool(picks))
+        if to_fetch:
+            self._kick_off_similar_image_fetch(to_fetch)
+
+    def _kick_off_similar_image_fetch(self, names: list):
+        old = getattr(self, "_similar_image_fetcher", None)
+        if old is not None:
+            old.stop()
+            self._retiring_artist_fetchers.append(old)
+            old.finished.connect(lambda f=old: self._retiring_artist_fetchers.remove(f))
+        fetcher = ArtistImageFetcher(names)
+        fetcher.image_fetched.connect(self._on_artist_image_fetched)
+        fetcher.image_missing.connect(self._on_artist_image_missing)
+        fetcher.finished.connect(lambda f=fetcher: self._on_similar_fetch_finished(f))
+        self._similar_image_fetcher = fetcher
+        fetcher.start()
+
+    def _on_similar_fetch_finished(self, fetcher):
+        if fetcher is getattr(self, "_similar_image_fetcher", None):
+            self._similar_image_fetcher = None
+
+    def _render_missing_albums(self, artist_name: str, candidates: list):
+        # "Popular albums you don't have" - Last.fm's most-listened albums
+        # for this artist that aren't in the library. Editions count as
+        # owned ("Album (Deluxe)" covers "Album").
+        local = []
+        norm_artist = artist_name.lower()
+        for key in self.sorted_album_keys:
+            meta = self.album_display_meta.get(key)
+            if meta and primary_artist_name(meta["artist"]).lower() == norm_artist:
+                local.append(normalize_track_title(meta["title"]))
+        missing = []
+        for name in candidates:
+            norm = normalize_track_title(name)
+            if not norm or "null" == norm or len(norm) < 2:
+                continue
+            lowered = name.lower()
+            if any(junk in lowered for junk in ("spotify", "remix", "live at", "live from", "karaoke", "instrumental")):
+                continue
+            if any(norm == l or l.startswith(norm) or norm.startswith(l) for l in local if l):
+                continue
+            if name not in missing:
+                missing.append(name)
+            if len(missing) >= 4:
+                break
+        if missing and local:
+            self.artist_missing_albums_label.setText(
+                "Popular albums you don't have:  " + "  \u00b7  ".join(missing)
+            )
+            self.artist_missing_albums_label.setVisible(True)
+        else:
+            self.artist_missing_albums_label.setVisible(False)
+
+    def _render_artist_extra_stats(self, stats: dict):
+        rank = stats.get("rank")
+        if rank:
+            if rank == 1:
+                text = "\U0001F451 Your #1 artist"
+            elif rank <= 10:
+                text = f"Your #{rank} artist"
+            else:
+                text = f"#{rank} of {stats.get('artist_count', 0)} artists you play"
+            self.artist_detail_rank_label.setText(text)
+        self.artist_detail_rank_label.setVisible(bool(rank))
+        top = stats.get("top_track")
+        if top:
+            self.artist_detail_top_song_label.setText(f"Your top song: {top[0]} ({_plays_text(top[1])})")
+        self.artist_detail_top_song_label.setVisible(bool(top))
+
+        monthly = stats.get("monthly") or []
+        has_months = any(monthly)
+        if has_months:
+            labels = [time.strftime("%b %Y", time.struct_time((y, m, 1, 0, 0, 0, 0, 1, -1)))
+                      for y, m in stats.get("months", [])]
+            self.artist_detail_monthly_bars.set_data(monthly, labels)
+            bar_color = QColor(self._current_accent)
+            hue, sat, light, _alpha = bar_color.getHsl()
+            if light < 170:  # a dark album cover's color would vanish on the dark card
+                bar_color.setHsl(hue, sat, 170)
+            self.artist_detail_monthly_bars.set_accent(bar_color)
+        self.artist_detail_months_caption.setVisible(has_months)
+        self.artist_detail_monthly_bars.setVisible(has_months)
+        self._render_your_most_played(stats.get("top_tracks", []))
+
+    def _render_your_most_played(self, top_tracks: list):
+        layout = self.artist_your_songs_rows_layout
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        rank = 0
+        for path, count in top_tracks:
+            album_key = self.track_to_album_key.get(path)
+            if not album_key:
+                continue
+            rank += 1
+            row = TopSongRow(rank, self.get_track_title(path), _plays_text(count), playable=True,
+                             track_path=path, parent=self.artist_your_songs_section)
+            row.doubleClicked.connect(lambda ak=album_key, tp=path: self._browse_to_track(ak, tp, autoplay=True))
+            layout.addWidget(row)
+        # Not worth a whole section for a single song.
+        self.artist_your_songs_section.setVisible(rank >= 2)
+
+    def _play_artist_all(self, shuffle: bool):
+        # Plays every song you have by the open artist - album by album
+        # in the grid's order, or all shuffled together.
+        name = self.artist_filter_name
+        if not name:
+            return
+        norm = name.lower()
+        paths = []
+        for key in self.sorted_album_keys:
+            meta = self.album_display_meta.get(key)
+            if meta and primary_artist_name(meta["artist"]).lower() == norm:
+                paths.extend(self.album_tracks.get(key, []))
+        if not paths:
+            return
+        if shuffle:
+            random.shuffle(paths)
+        mix_key = f"__mix__artist_all__{norm}"
+        self._set_mix(
+            mix_key, f"{name} \u2014 {'Shuffled' if shuffle else 'All Songs'}",
+            "Every song you have by them", "artist_top", paths,
+        )
+        if mix_key in self.album_tracks:
+            self._browse_to_track(mix_key, self.album_tracks[mix_key][0], autoplay=True)
 
     def _render_artist_top_songs(self, tracks: list):
         # Clears and rebuilds the row widgets from Last.fm's top-tracks
@@ -791,15 +1392,17 @@ class ArtistsMixin:
                 return self.make_pixmap_rounded(square, radius=size // 2)
         return self.generate_artist_avatar_pixmap(name, size=size)
 
-    def _apply_artist_banner_backdrop(self, pixmap: QPixmap):
-        # A soft per-widget gradient wash behind the artist hero banner,
-        # tinted from that artist's own photo - reuses the same
-        # compute_average_color() the track-playback theme uses, but
-        # applied only to this one widget's own stylesheet rather than
-        # going through apply_theme(), which would recolor the entire
-        # app just because someone's browsing an artist rather than
-        # actually playing something. Purely decorative - never touches
-        # self._current_accent.
+    def _apply_artist_banner_backdrop(self, pixmap: QPixmap, image_bytes: Optional[bytes] = None):
+        # Behind the artist header: a blurred, darkened copy of the
+        # artist's real photo when there is one, otherwise a soft
+        # gradient tinted from the placeholder avatar's color. Only this
+        # one widget changes - never the app-wide theme (apply_theme),
+        # which follows what's playing, not what's being browsed.
+        if image_bytes:
+            image = decode_image(image_bytes, fill_px=64)
+            if not image.isNull():
+                self.artist_filter_banner.set_backdrop(image)
+                return
         base = self.compute_average_color(pixmap)
         # Lightened copy for the gradient's far edge - a single flat
         # color read as a plain background fill rather than the subtle
@@ -807,16 +1410,7 @@ class ArtistsMixin:
         edge = QColor(
             min(255, base.red() + 14), min(255, base.green() + 14), min(255, base.blue() + 18)
         )
-        self.artist_filter_banner.setStyleSheet(f"""
-            QWidget#ArtistHeroBanner {{
-                background: qlineargradient(
-                    x1:0, y1:0, x2:1, y2:0.6,
-                    stop:0 {edge.name()}, stop:1 {base.name()}
-                );
-                border-radius: 16px;
-                border: 1px solid rgba(255,255,255,0.06);
-            }}
-        """)
+        self.artist_filter_banner.set_gradient(edge, base)
 
     def _kick_off_artist_image_fetch(self, groups: list):
         # Only actually reaches the network for artists that don't
@@ -845,16 +1439,24 @@ class ArtistsMixin:
 
     def _on_artist_image_fetched(self, name: str, image_bytes: bytes):
         self._save_cached_artist_image(name, image_bytes)
-        # Update just this one tile in place, if it's still on screen -
-        # rebuilding the whole grid for one photo landing would be
-        # wasteful, and could fight with whatever the person's doing on
-        # the page right now (e.g. mid-scroll).
-        pixmap = self.artist_image_bytes_to_pixmap(image_bytes, name, size=ARTIST_COVER_SIZE)
-        for i in range(self.artist_grid.count()):
-            widget = self.artist_grid.itemWidget(self.artist_grid.item(i))
-            if isinstance(widget, AlbumCardWidget) and widget.mode == "artist" and widget.album_key == name:
-                widget.cover_label.setPixmap(pixmap)
-                break
+        # Update just the tiles showing this artist, in place - rebuilding
+        # a whole grid for one photo landing would be wasteful, and could
+        # fight with whatever the person's doing on the page right now
+        # (e.g. mid-scroll). The new photo fades in over the placeholder.
+        pixmap = None
+        for grid in self._all_artist_card_grids():
+            for i in range(grid.count()):
+                widget = grid.itemWidget(grid.item(i))
+                if isinstance(widget, AlbumCardWidget) and widget.mode == "artist" and widget.album_key == name:
+                    if pixmap is None:
+                        pixmap = self.artist_image_bytes_to_pixmap(image_bytes, name, size=ARTIST_COVER_SIZE)
+                    widget.set_cover_pixmap(pixmap, animate=widget.isVisible())
+        # Same for a "Fans Also Like" bubble on the open artist page.
+        if hasattr(self, "artist_similar_grid"):
+            for i in range(self.artist_similar_grid.count()):
+                bubble = self.artist_similar_grid.itemWidget(self.artist_similar_grid.item(i))
+                if isinstance(bubble, SimilarArtistBubble) and bubble.name.lower() == name.lower():
+                    bubble.set_photo(self.artist_image_bytes_to_pixmap(image_bytes, name, size=SimilarArtistBubble.PHOTO))
         # The (bigger) artist detail panel on Library also shows this same
         # photo - if it's currently displaying this exact artist, refresh
         # it too rather than leaving it stuck on the generated avatar
@@ -862,7 +1464,7 @@ class ArtistsMixin:
         if self.artist_filter_name == name:
             detail_pixmap = self.artist_image_bytes_to_pixmap(image_bytes, name, size=ARTIST_DETAIL_PHOTO_SIZE)
             self.artist_detail_photo.setPixmap(detail_pixmap)
-            self._apply_artist_banner_backdrop(detail_pixmap)
+            self._apply_artist_banner_backdrop(detail_pixmap, image_bytes)
 
     def _on_artist_image_fetch_finished(self, fetcher=None):
         # Same rule as _on_artist_info_fetch_finished.

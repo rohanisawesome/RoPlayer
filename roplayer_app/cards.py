@@ -1,10 +1,13 @@
 """Album/artist/playlist cards and the track row widgets."""
+import math
 from PyQt6.QtCore import (
     QEasingCurve,
     QPropertyAnimation,
     QRect,
+    QRectF,
     QSize,
     Qt,
+    QVariantAnimation,
     pyqtProperty,
     pyqtSignal,
 )
@@ -16,6 +19,7 @@ from PyQt6.QtGui import (
     QPixmap,
 )
 from PyQt6.QtWidgets import (
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QVBoxLayout,
@@ -177,6 +181,16 @@ class AlbumCardWidget(QWidget):
         # out of sync with where the cover actually ended up.
         layout.activate()
         cover_rect = self.cover_label.geometry()
+        # Remembered so an artist photo can grow a little on hover and
+        # shrink back to exactly here (see _apply_hover_zoom).
+        self._cover_base_rect = QRect(cover_rect)
+        self._zoom = 0.0
+        self._zoom_anim = None
+        # Artist cards only: a softly breathing ring around the photo
+        # while one of this artist's songs is playing (see set_now_playing).
+        self._ring_phase = 0.0
+        self._ring_anim = None
+        self._fade_anim = None
 
         # A real child widget, not something drawn in paintEvent() - cover_label
         # above is also a child widget occupying this exact corner, and
@@ -326,6 +340,78 @@ class AlbumCardWidget(QWidget):
         if self._now_playing == is_playing:
             return
         self._now_playing = is_playing
+        if self.mode == "artist":
+            if is_playing:
+                if self._ring_anim is None:
+                    self._ring_anim = QVariantAnimation(self)
+                    self._ring_anim.setStartValue(0.0)
+                    self._ring_anim.setEndValue(1.0)
+                    self._ring_anim.setDuration(1800)
+                    self._ring_anim.setLoopCount(-1)
+                    self._ring_anim.valueChanged.connect(self._on_ring_tick)
+                self._ring_anim.start()
+            elif self._ring_anim is not None:
+                self._ring_anim.stop()
+        self.update()
+
+    def _on_ring_tick(self, value):
+        self._ring_phase = float(value)
+        # Only the ring's own area needs repainting, not the whole card.
+        self.update(self.cover_label.geometry().adjusted(-10, -10, 10, 10))
+
+    def hideEvent(self, event):
+        # No point animating a ring nobody can see (another tab is open).
+        if self._ring_anim is not None:
+            self._ring_anim.pause()
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        if self._ring_anim is not None and self._now_playing:
+            if self._ring_anim.state() == QVariantAnimation.State.Paused:
+                self._ring_anim.resume()
+            elif self._ring_anim.state() == QVariantAnimation.State.Stopped:
+                self._ring_anim.start()
+        super().showEvent(event)
+
+    def set_cover_pixmap(self, pixmap: QPixmap, animate: bool = False):
+        # Swaps the picture, optionally fading the new one in - used when a
+        # real artist photo finishes downloading, so it appears smoothly
+        # instead of popping in over the placeholder letter.
+        self.cover_label.setPixmap(pixmap)
+        if not animate:
+            return
+        effect = QGraphicsOpacityEffect(self.cover_label)
+        self.cover_label.setGraphicsEffect(effect)
+        anim = QPropertyAnimation(effect, b"opacity", self)
+        anim.setDuration(420)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        # Drop the effect when done - an idle opacity effect still costs
+        # an extra offscreen render on every repaint.
+        anim.finished.connect(lambda: self.cover_label.setGraphicsEffect(None))
+        anim.start()
+        self._fade_anim = anim
+
+    def _animate_hover_zoom(self, target: float):
+        if self.mode != "artist":
+            return
+        if self._zoom_anim is not None:
+            self._zoom_anim.stop()
+        anim = QVariantAnimation(self)
+        anim.setStartValue(self._zoom)
+        anim.setEndValue(target)
+        anim.setDuration(160)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.valueChanged.connect(self._apply_hover_zoom)
+        anim.start()
+        self._zoom_anim = anim
+
+    def _apply_hover_zoom(self, value):
+        self._zoom = float(value)
+        base = self._cover_base_rect
+        grow = round(base.width() * 0.06 * self._zoom / 2)
+        self.cover_label.setGeometry(base.adjusted(-grow, -grow, grow, grow))
         self.update()
 
     def set_accent(self, accent: QColor):
@@ -351,6 +437,28 @@ class AlbumCardWidget(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, alpha))
             painter.drawRoundedRect(self.rect(), 10, 10)
+        if self.mode == "artist":
+            if self._now_playing:
+                # A circle hugging the round photo, breathing slowly,
+                # instead of the album cards' rounded-box outline.
+                glow = 0.5 - 0.5 * math.cos(2 * math.pi * self._ring_phase)
+                ring = QRectF(self.cover_label.geometry()).adjusted(-3.5, -3.5, 3.5, 3.5)
+                # The accent comes from the playing song's cover, which can
+                # be almost black - lift it so the ring always shows.
+                ring_color = QColor(self._accent)
+                hue, sat, light, _alpha = ring_color.getHsl()
+                if light < 170:
+                    ring_color.setHsl(hue, sat, 170)
+                halo = QColor(ring_color)
+                halo.setAlpha(int(35 + 70 * glow))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(halo, 3 + 4 * glow))
+                spread = 1.5 + 2.5 * glow
+                painter.drawEllipse(ring.adjusted(-spread, -spread, spread, spread))
+                painter.setPen(QPen(ring_color, 2.5))
+                painter.drawEllipse(ring)
+            painter.end()
+            return
         if self._selected or self._now_playing:
             # One ring, not two - _selected (you're browsing this album)
             # and _now_playing (this album is what's actually playing)
@@ -367,11 +475,13 @@ class AlbumCardWidget(QWidget):
 
     def enterEvent(self, event):
         self._hovered = True
+        self._animate_hover_zoom(1.0)
         self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self._hovered = False
+        self._animate_hover_zoom(0.0)
         self.update()
         super().leaveEvent(event)
 
@@ -415,6 +525,79 @@ class AlbumCardWidget(QWidget):
             event.ignore()
         self._hovered = False
         self.update()
+
+
+class SimilarArtistBubble(QWidget):
+    # One small round photo + name in an artist page's "Fans also like"
+    # row. Artists you own are bright and open their page on click;
+    # artists you don't are dimmed and just say so on hover.
+    clicked = pyqtSignal()
+    PHOTO = 72
+
+    def __init__(self, pixmap: QPixmap, name: str, owned: bool, parent=None):
+        super().__init__(parent)
+        self.name = name
+        self.owned = owned
+        self._hovered = False
+        self.setFixedSize(self.PHOTO + 24, self.PHOTO + 40)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 6, 4, 4)
+        layout.setSpacing(5)
+        self.photo_label = QLabel(self)
+        self.photo_label.setFixedSize(self.PHOTO, self.PHOTO)
+        self.photo_label.setScaledContents(True)
+        self.photo_label.setPixmap(pixmap)
+        self.photo_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        layout.addWidget(self.photo_label, alignment=Qt.AlignmentFlag.AlignHCenter)
+        name_label = QLabel(self)
+        font = QFont(UI_FONT_FAMILIES)
+        font.setPixelSize(11)
+        font.setWeight(QFont.Weight.DemiBold if owned else QFont.Weight.Normal)
+        name_label.setFont(font)
+        name_label.setStyleSheet(
+            f"color: {'rgba(255,255,255,0.92)' if owned else 'rgba(255,255,255,0.45)'}; background: transparent;"
+        )
+        name_label.setText(name_label.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, self.width() - 8))
+        name_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        name_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        layout.addWidget(name_label)
+        if owned:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip(f"{name} — in your library")
+        else:
+            effect = QGraphicsOpacityEffect(self.photo_label)
+            effect.setOpacity(0.4)
+            self.photo_label.setGraphicsEffect(effect)
+            self.setToolTip(f"{name} — not in your library")
+
+    def set_photo(self, pixmap: QPixmap):
+        self.photo_label.setPixmap(pixmap)
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        if self._hovered and self.owned:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 22))
+            painter.drawRoundedRect(self.rect(), 10, 10)
+            painter.end()
+        super().paintEvent(event)
+
+    def mousePressEvent(self, event):
+        if self.owned and event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
 
 
 class TopSongRow(QWidget):

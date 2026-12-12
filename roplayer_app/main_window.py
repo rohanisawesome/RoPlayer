@@ -67,6 +67,7 @@ from roplayer_app.common import (
 from roplayer_app.lastfm import ArtistImageFetcher, ArtistInfoFetcher
 from roplayer_app.library import LibraryScanner
 from roplayer_app.widgets import (
+    ArtistHeroBanner,
     AutoHeightIconGrid,
     ClickAnywhereSliderStyle,
     ToastLabel,
@@ -76,6 +77,7 @@ from roplayer_app.widgets import (
     JumpSeekSlider,
     LyricsListWidget,
     ManualSizeGrip,
+    MonthlyBarsWidget,
     MorphingLoopButton,
     MorphingPlayPauseButton,
     NowPlayingListWidget,
@@ -1069,6 +1071,11 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
             self.refresh_home_shelves()
         elif index == self.TAB_PLAYLISTS:
             self.rebuild_playlist_grid()
+        elif index == self.TAB_ARTISTS:
+            # Fresh play counts, shelves and now-playing ring, plus the
+            # tiles' fade-in - the grid itself is only rebuilt if its
+            # order changed (see on_artists_tab_shown).
+            self.on_artists_tab_shown()
         # Artist view isn't refreshed here on every switch, unlike Home
         # above - grouping only changes when the library itself changes
         # (a scan/rescan), which already calls refresh_artist_grid()
@@ -1168,7 +1175,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         # and the async fetch callbacks below it. The background itself
         # isn't set here - see _apply_artist_banner_backdrop, which tints
         # it fresh from each artist's own photo every time this is shown.
-        self.artist_filter_banner = QWidget(self)
+        self.artist_filter_banner = ArtistHeroBanner(self)
         self.artist_filter_banner.setObjectName("ArtistHeroBanner")
         artist_detail_layout = QVBoxLayout(self.artist_filter_banner)
         artist_detail_layout.setContentsMargins(20, 18, 20, 20)
@@ -1196,8 +1203,27 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         artist_filter_back_btn.clicked.connect(self.close_artist_detail_view)
         detail_name_row.addWidget(self.artist_filter_label)
         detail_name_row.addStretch(1)
+        # Play everything you have by this artist, in album order or
+        # shuffled - see _play_artist_all.
+        self.artist_play_all_btn = QPushButton("\u25B6  Play", self)
+        self.artist_play_all_btn.setObjectName("ArtistPlayButton")
+        self.artist_play_all_btn.setToolTip("Play every song you have by this artist")
+        self.artist_play_all_btn.clicked.connect(lambda: self._play_artist_all(shuffle=False))
+        self.artist_shuffle_btn = QPushButton("\U0001F500  Shuffle", self)
+        self.artist_shuffle_btn.setObjectName("ArtistShuffleButton")
+        self.artist_shuffle_btn.setToolTip("Shuffle every song you have by this artist")
+        self.artist_shuffle_btn.clicked.connect(lambda: self._play_artist_all(shuffle=True))
         detail_name_row.addWidget(artist_filter_back_btn, alignment=Qt.AlignmentFlag.AlignTop)
         detail_info_col.addLayout(detail_name_row)
+
+        # Genre tags from Last.fm ("indie pop", "rap" ...) as small chips -
+        # filled in by _render_artist_tags, hidden until there are some.
+        self.artist_tags_row = QWidget(self)
+        self.artist_tags_layout = QHBoxLayout(self.artist_tags_row)
+        self.artist_tags_layout.setContentsMargins(0, 0, 0, 0)
+        self.artist_tags_layout.setSpacing(6)
+        self.artist_tags_row.setVisible(False)
+        detail_info_col.addWidget(self.artist_tags_row)
 
         # Public listener/scrobble counts from Last.fm - same kind of
         # numbers Last.fm's own artist pages show, not anything tied to
@@ -1218,12 +1244,32 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self.artist_detail_bio_label = QLabel("", self)
         self.artist_detail_bio_label.setObjectName("ArtistDetailBio")
         self.artist_detail_bio_label.setWordWrap(True)
-        # Capped at ~4 lines worth of height - a full Last.fm bio can run
-        # to several paragraphs, which would push the album grid below
-        # much further down than makes sense for what's meant to be a
-        # short "mini biography", not the whole thing.
-        self.artist_detail_bio_label.setMaximumHeight(84)
+        self.artist_detail_bio_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        # Shortened to 3 lines until "Read more" is clicked - see
+        # _update_bio_collapse.
+        self.artist_bio_expanded = False
         detail_info_col.addWidget(self.artist_detail_bio_label)
+        self.artist_bio_toggle_btn = QPushButton("Read more", self)
+        self.artist_bio_toggle_btn.setObjectName("ArtistBioToggle")
+        self.artist_bio_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.artist_bio_toggle_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.artist_bio_toggle_btn.clicked.connect(self._toggle_artist_bio)
+        self.artist_bio_toggle_btn.setVisible(False)
+        # The bio wraps differently at a new width - recheck "Read more".
+        self.artist_filter_banner.resized.connect(lambda: QTimer.singleShot(0, self._update_bio_collapse))
+        detail_info_col.addWidget(self.artist_bio_toggle_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        detail_info_col.addStretch(1)
+        # Own row under the bio, so the name row stays narrow enough for
+        # smaller windows.
+        play_row = QHBoxLayout()
+        play_row.setContentsMargins(0, 6, 0, 0)
+        play_row.setSpacing(8)
+        for btn in (self.artist_play_all_btn, self.artist_shuffle_btn):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            play_row.addWidget(btn)
+        play_row.addStretch(1)
+        detail_info_col.addLayout(play_row)
 
         detail_top_row.addLayout(detail_info_col, stretch=1)
 
@@ -1268,6 +1314,24 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self.artist_detail_since_label.setWordWrap(True)
         stats_card_layout.addSpacing(6)
         stats_card_layout.addWidget(self.artist_detail_since_label)
+
+        # "Your #3 artist" and your most-played song by them.
+        self.artist_detail_rank_label = QLabel("", self.artist_detail_stats_card)
+        self.artist_detail_rank_label.setObjectName("ArtistYourStatsRank")
+        self.artist_detail_rank_label.setWordWrap(True)
+        stats_card_layout.addWidget(self.artist_detail_rank_label)
+        self.artist_detail_top_song_label = QLabel("", self.artist_detail_stats_card)
+        self.artist_detail_top_song_label.setObjectName("ArtistYourStatsSince")
+        self.artist_detail_top_song_label.setWordWrap(True)
+        stats_card_layout.addWidget(self.artist_detail_top_song_label)
+
+        # Plays per month, last 12 months.
+        stats_card_layout.addSpacing(6)
+        self.artist_detail_months_caption = QLabel("LAST 12 MONTHS", self.artist_detail_stats_card)
+        self.artist_detail_months_caption.setObjectName("ArtistYourStatsHeading")
+        stats_card_layout.addWidget(self.artist_detail_months_caption)
+        self.artist_detail_monthly_bars = MonthlyBarsWidget(self.artist_detail_stats_card)
+        stats_card_layout.addWidget(self.artist_detail_monthly_bars)
 
         self.artist_detail_stats_card.setVisible(False)
         detail_top_row.addWidget(self.artist_detail_stats_card, alignment=Qt.AlignmentFlag.AlignTop)
@@ -1374,6 +1438,69 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self.artist_top_songs_highlight = TopSongsHighlightOverlay(self.artist_top_songs_section)
         self.artist_top_songs_section.setVisible(False)
 
+        # Everything on an artist page below the album grid lives in one
+        # box, so it can all be hidden in one go when leaving the page.
+        self.artist_extras = QWidget(self)
+        extras_layout = QVBoxLayout(self.artist_extras)
+        extras_layout.setContentsMargins(0, 0, 0, 0)
+        extras_layout.setSpacing(0)
+
+        # Popular albums (on Last.fm) that aren't in this library.
+        self.artist_missing_albums_label = QLabel("", self)
+        self.artist_missing_albums_label.setObjectName("ArtistMissingAlbums")
+        self.artist_missing_albums_label.setWordWrap(True)
+        self.artist_missing_albums_label.setVisible(False)
+        extras_layout.addWidget(self.artist_missing_albums_label)
+
+        # Top Songs (what fans play) and Your Most Played (what you play),
+        # side by side.
+        songs_row = QWidget(self)
+        songs_row_layout = QHBoxLayout(songs_row)
+        songs_row_layout.setContentsMargins(0, 0, 0, 0)
+        songs_row_layout.setSpacing(28)
+        songs_row_layout.addWidget(self.artist_top_songs_section, 1, Qt.AlignmentFlag.AlignTop)
+        self.artist_your_songs_section = QWidget(self)
+        your_songs_layout = QVBoxLayout(self.artist_your_songs_section)
+        your_songs_layout.setContentsMargins(2, 20, 2, 4)
+        your_songs_layout.setSpacing(6)
+        your_songs_heading_row = QHBoxLayout()
+        your_songs_heading = QLabel("Your Most Played", self)
+        your_songs_heading.setObjectName("PinnedSectionHeading")
+        your_songs_heading_row.addWidget(your_songs_heading)
+        your_songs_heading_row.addStretch(1)
+        your_songs_layout.addLayout(your_songs_heading_row)
+        self.artist_your_songs_rows_layout = QVBoxLayout()
+        self.artist_your_songs_rows_layout.setSpacing(0)
+        your_songs_layout.addLayout(self.artist_your_songs_rows_layout)
+        self.artist_your_songs_section.setVisible(False)
+        songs_row_layout.addWidget(self.artist_your_songs_section, 1, Qt.AlignmentFlag.AlignTop)
+        extras_layout.addWidget(songs_row)
+
+        # "Fans also like" - similar artists from Last.fm, the ones in
+        # this library first (and clickable). See _render_similar_artists.
+        self.artist_similar_section = QWidget(self)
+        similar_layout = QVBoxLayout(self.artist_similar_section)
+        similar_layout.setContentsMargins(2, 22, 2, 4)
+        similar_layout.setSpacing(4)
+        similar_heading = QLabel("Fans Also Like", self)
+        similar_heading.setObjectName("PinnedSectionHeading")
+        similar_layout.addWidget(similar_heading)
+        self.artist_similar_grid = AutoHeightIconGrid(self, max_rows=2)
+        self.artist_similar_grid.setObjectName("AlbumGrid")
+        self.artist_similar_grid.setViewMode(QListWidget.ViewMode.IconMode)
+        self.artist_similar_grid.setGridSize(QSize(104, 120))
+        self.artist_similar_grid.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.artist_similar_grid.setMovement(QListWidget.Movement.Static)
+        self.artist_similar_grid.setSpacing(4)
+        self.artist_similar_grid.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.artist_similar_grid.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.artist_similar_grid.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.artist_similar_grid.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        similar_layout.addWidget(self.artist_similar_grid)
+        self.artist_similar_section.setVisible(False)
+        extras_layout.addWidget(self.artist_similar_section)
+        self.artist_extras.setVisible(False)
+
         scroll_content = QWidget()
         scroll_layout = QVBoxLayout(scroll_content)
         scroll_layout.setContentsMargins(0, 0, 0, 0)
@@ -1399,7 +1526,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self._update_library_sort_button_text()
         scroll_layout.addWidget(self.library_sort_row)
         scroll_layout.addWidget(self.album_grid)
-        scroll_layout.addWidget(self.artist_top_songs_section)
+        scroll_layout.addWidget(self.artist_extras)
         # Claims any leftover vertical space itself, rather than leaving
         # it split above/below the content - setWidgetResizable(True)
         # below stretches scroll_content to fill the whole viewport even
@@ -1417,6 +1544,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll_area.setWidget(scroll_content)
+        self.library_scroll_area = scroll_area
 
         left_layout.addWidget(scroll_area)
         return left_widget
@@ -1876,6 +2004,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self.artist_filter_name = None
         self.artist_filter_banner.setVisible(False)
         self.artist_top_songs_section.setVisible(False)
+        self.artist_extras.setVisible(False)
         # Pinned albums also get a shortcut copy in their own section
         # above (see rebuild_pinned_grid) - but stay right here too, in
         # their normal alphabetical spot, rather than being pulled out of
@@ -2055,6 +2184,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
         self.artist_filter_name = None
         self.artist_filter_banner.setVisible(False)
         self.artist_top_songs_section.setVisible(False)
+        self.artist_extras.setVisible(False)
 
         self.album_grid.clear()
         self._clear_card_selection()
@@ -2161,6 +2291,9 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
             return
         self._now_playing_outline_key = self.active_playing_album_key
         self._now_playing_outline_track_path = current_track_path
+        # Artist tiles get their own ring (whose song is playing, not
+        # which album) - see _refresh_artist_now_playing_rings.
+        self._refresh_artist_now_playing_rings()
 
         # Clears every album/playlist card across every grid outright,
         # rather than only the ones _now_playing_card_widgets happened to
@@ -2234,6 +2367,7 @@ class AdaptiveMusicPlayer(HomeMixin, PlaylistsMixin, ArtistsMixin, QueueMixin, T
                 card.set_accent(self._current_accent)
             except RuntimeError:
                 pass  # already destroyed by a grid rebuild since the last scan
+        self._push_accent_to_artist_rings()
 
     def _clear_card_selection(self):
         # Unlike a bare `self.selected_cards = []`, this actually tells

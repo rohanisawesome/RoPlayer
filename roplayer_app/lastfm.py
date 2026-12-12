@@ -424,6 +424,71 @@ class ArtistInfoFetcher(QThread):
         return html.unescape(text).strip()
 
 
+# --------------------------------------------------------------------------
+# Similar artists (Deezer) and genre tags (MusicBrainz) for an artist page.
+# Neither needs an API key. Last.fm's artist.getsimilar/gettoptags would be
+# the obvious source, but Last.fm now answers those (and artist.getinfo)
+# with "Pro Required" for this app's key.
+# --------------------------------------------------------------------------
+class ArtistExtrasFetcher(QThread):
+    # artist name, [similar artist name, ...] or None, [genre tag, ...] or
+    # None - None means that source couldn't be reached (keep the cache).
+    extras_fetched = pyqtSignal(str, object, object)
+
+    def __init__(self, artist_name: str):
+        super().__init__()
+        self.artist_name = artist_name
+
+    def _get_json(self, url: str):
+        # USER_AGENT names the app and links its repo - MusicBrainz asks
+        # every client to identify itself like that.
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=8) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def run(self):
+        similar = None
+        tags = None
+        wanted = ArtistImageFetcher._normalize_name(self.artist_name)
+        query = urllib.parse.quote(self.artist_name)
+        try:
+            data = self._get_json(f"https://api.deezer.com/search/artist?q={query}&limit=10")
+            results = [r for r in (data.get("data") or [])
+                       if ArtistImageFetcher._normalize_name(r.get("name", "")) == wanted]
+            if results:
+                best = max(results, key=lambda r: r.get("nb_fan", 0) or 0)
+                related = self._get_json(f"https://api.deezer.com/artist/{best['id']}/related?limit=40")
+                similar = [a.get("name", "") for a in (related.get("data") or []) if a.get("name")]
+            else:
+                similar = []
+        except Exception:
+            pass  # network trouble - leave whatever's cached alone
+        try:
+            mb_query = urllib.parse.quote(f'artist:"{self.artist_name}"')
+            mb_url = f"https://musicbrainz.org/ws/2/artist/?query={mb_query}&limit=5&fmt=json"
+            try:
+                data = self._get_json(mb_url)
+            except urllib.error.HTTPError as e:
+                if e.code != 503:  # 503 = MusicBrainz's "slow down" - wait and retry once
+                    raise
+                time.sleep(1.5)
+                data = self._get_json(mb_url)
+            matches = [a for a in (data.get("artists") or [])
+                       if ArtistImageFetcher._normalize_name(a.get("name", "")) == wanted]
+            # Several artists can share a name; the best-scoring one that
+            # actually has tags is almost always the one people mean.
+            tagged = [a for a in matches if a.get("tags")]
+            chosen = tagged[0] if tagged else None
+            tags = []
+            if chosen:
+                ranked = sorted(chosen["tags"], key=lambda t: t.get("count", 0), reverse=True)
+                tags = [t.get("name", "") for t in ranked if t.get("name") and t.get("count", 0) > 0]
+        except Exception:
+            pass
+        if similar is not None or tags is not None:
+            self.extras_fetched.emit(self.artist_name, similar, tags)
+
+
 # Last.FM Connection Management Dialog UI
 # --------------------------------------------------------------------------
 class LastfmLovedFetcher(QThread):

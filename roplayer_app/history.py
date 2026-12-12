@@ -540,8 +540,87 @@ class PlayHistoryMixin:
         if track_counts:
             top_path, top_count = max(track_counts.items(), key=lambda kv: kv[1])
             stats["top_track"] = (self.get_track_title(top_path), top_count)
+        # Your own most-played songs by this artist, most first:
+        # [(path, count), ...] - feeds the "Your Most Played" list.
+        stats["top_tracks"] = sorted(track_counts.items(), key=lambda kv: kv[1], reverse=True)[:5]
+
+        # Plays per calendar month for the last 12 months, oldest first -
+        # feeds the little bar chart on the Your Stats card.
+        now = time.localtime()
+        months = []
+        year, month = now.tm_year, now.tm_mon
+        for _ in range(12):
+            months.append((year, month))
+            month -= 1
+            if month == 0:
+                year, month = year - 1, 12
+        months.reverse()
+        month_index = {ym: i for i, ym in enumerate(months)}
+        monthly = [0] * 12
+        oldest_ts = time.mktime((months[0][0], months[0][1], 1, 0, 0, 0, 0, 0, -1))
+        for record in self.get_recent_plays(since_ts=int(oldest_ts)):
+            if record.get("album_key") not in matching_album_keys:
+                continue
+            t = time.localtime(record.get("ts", 0))
+            i = month_index.get((t.tm_year, t.tm_mon))
+            if i is not None:
+                monthly[i] += 1
+        stats["monthly"] = monthly
+        stats["months"] = months
+
+        # Where this artist sits among everyone you listen to (1 = most
+        # played). None if you've never played them.
+        stats["rank"] = None
+        stats["artist_count"] = 0
+        if stats["total_plays"]:
+            summary = self.get_artist_play_summary()
+            ranked = sorted(summary.values(), key=lambda e: e["plays"], reverse=True)
+            ranked = [e for e in ranked if e["plays"] > 0]
+            stats["artist_count"] = len(ranked)
+            for i, entry in enumerate(ranked):
+                if entry["norm"] == norm:
+                    stats["rank"] = i + 1
+                    break
 
         return stats
+
+    def get_artist_play_summary(self) -> dict:
+        # One pass over the whole play log, grouped by artist (same
+        # primary_artist_name grouping the Artists tab uses):
+        # {lowercased name: {"norm", "plays", "plays_30d", "last_ts"}}.
+        # Every artist in the library is listed, even with 0 plays.
+        # Cached until the play log or the library changes.
+        history = self._load_play_history()
+        stamp = (id(history), len(history), len(self.sorted_album_keys))
+        cache = getattr(self, "_artist_summary_cache", None)
+        if cache is not None and cache[0] == stamp:
+            return cache[1]
+
+        artist_of_album = {}
+        summary = {}
+        for key in self.sorted_album_keys:
+            meta = self.album_display_meta.get(key)
+            if not meta:
+                continue
+            norm = primary_artist_name(meta["artist"]).lower()
+            artist_of_album[key] = norm
+            summary.setdefault(norm, {"norm": norm, "plays": 0, "plays_30d": 0, "last_ts": 0})
+
+        month_ago = int(time.time()) - 30 * 86400
+        for record in history:
+            norm = artist_of_album.get(record.get("album_key"))
+            if norm is None:
+                continue
+            entry = summary[norm]
+            ts = record.get("ts", 0) or 0
+            entry["plays"] += 1
+            if ts >= month_ago:
+                entry["plays_30d"] += 1
+            if ts > entry["last_ts"]:
+                entry["last_ts"] = ts
+
+        self._artist_summary_cache = (stamp, summary)
+        return summary
 
     def get_recently_added_albums(self, limit: int = 12) -> list:
         # Local stand-in for "new releases" - sorted by folder mtime (see

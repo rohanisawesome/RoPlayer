@@ -148,9 +148,60 @@ class ThemeMixin:
                 font-weight: 400; font-size: 13px; color: rgba(255,255,255,0.75);
             }}
             QWidget#ArtistHeroBanner {{
-                background-color: rgba(255,255,255,0.03);
-                border: 1px solid rgba(255,255,255,0.06);
-                border-radius: 16px;
+                background: transparent;
+                border: none;
+            }}
+            QPushButton#ArtistPlayButton {{
+                background-color: #FFFFFF;
+                color: #111111;
+                border: none;
+                border-radius: 14px;
+                padding: 6px 16px;
+                font-weight: 800;
+                font-size: 12px;
+            }}
+            QPushButton#ArtistPlayButton:hover {{
+                background-color: rgba(255,255,255,0.85);
+            }}
+            QPushButton#ArtistShuffleButton {{
+                background-color: rgba(255,255,255,0.12);
+                color: #FFFFFF;
+                border: 1px solid rgba(255,255,255,0.18);
+                border-radius: 14px;
+                padding: 6px 14px;
+                font-weight: 700;
+                font-size: 12px;
+            }}
+            QPushButton#ArtistShuffleButton:hover {{
+                background-color: rgba(255,255,255,0.2);
+            }}
+            QPushButton#ArtistBioToggle {{
+                background: transparent;
+                border: none;
+                padding: 0px;
+                font-weight: 700;
+                font-size: 12px;
+                color: rgba(255,255,255,0.9);
+                text-decoration: underline;
+            }}
+            QPushButton#ArtistBioToggle:hover {{
+                color: #FFFFFF;
+            }}
+            QLabel#ArtistTagChip {{
+                background-color: rgba(255,255,255,0.12);
+                border: 1px solid rgba(255,255,255,0.14);
+                border-radius: 10px;
+                padding: 2px 9px;
+                font-weight: 600;
+                font-size: 11px;
+                color: rgba(255,255,255,0.85);
+            }}
+            QLabel#ArtistYourStatsRank {{
+                font-weight: 800; font-size: 11px; color: rgba(255,255,255,0.85);
+            }}
+            QLabel#ArtistMissingAlbums {{
+                font-weight: 500; font-size: 12px; color: rgba(255,255,255,0.5);
+                padding: 10px 2px 0px 2px;
             }}
             QLabel#ArtistDetailPhoto {{
                 border-radius: {ARTIST_DETAIL_PHOTO_SIZE // 2}px;

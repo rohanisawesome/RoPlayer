@@ -16,9 +16,11 @@ from PyQt6.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
 )
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -1364,3 +1366,233 @@ class ElidingLabel(QLabel):
             super().setText(self._full_text)
             return
         super().setText(self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, width))
+
+
+class ArtistHeroBanner(QWidget):
+    # The big header box at the top of an artist page. Paints a blurred,
+    # darkened, zoomed-in copy of the artist's photo behind everything
+    # (set_backdrop) - or a plain two-color gradient when there's no real
+    # photo yet (set_gradient). Painted by hand, not through a stylesheet
+    # background, since a stylesheet can't blur or scale an image.
+    RADIUS = 16
+    resized = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._blur_source = None  # small, pre-blurred QImage
+        self._scaled_cache = None  # (size, QPixmap) - rescaled only on resize
+        self._colors = (QColor(40, 40, 48), QColor(28, 28, 34))
+
+    def set_backdrop(self, image):
+        # image: a QImage of the artist photo, or None. Blurred here once:
+        # shrinking it to a tiny size and letting the smooth upscale in
+        # paintEvent stretch it back out is a cheap, good-looking blur.
+        if image is None or image.isNull():
+            self._blur_source = None
+        else:
+            tiny = image.scaled(
+                28, 28, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            # Twice through a small size softens the leftover blockiness.
+            self._blur_source = tiny.scaled(
+                12, 12, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            ).scaled(
+                56, 56, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        self._scaled_cache = None
+        self.update()
+
+    def set_gradient(self, edge: QColor, base: QColor):
+        self._colors = (edge, base)
+        self._blur_source = None
+        self._scaled_cache = None
+        self.update()
+
+    def resizeEvent(self, event):
+        self._scaled_cache = None
+        super().resizeEvent(event)
+        self.resized.emit()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, self.RADIUS, self.RADIUS)
+        painter.setClipPath(path)
+
+        if self._blur_source is not None:
+            size = self.size()
+            if self._scaled_cache is None or self._scaled_cache[0] != size:
+                scaled = QPixmap.fromImage(self._blur_source).scaled(
+                    size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                self._scaled_cache = (size, scaled)
+            pixmap = self._scaled_cache[1]
+            # Centered crop
+            x = (pixmap.width() - self.width()) // 2
+            y = (pixmap.height() - self.height()) // 2
+            painter.drawPixmap(0, 0, pixmap, x, y, self.width(), self.height())
+            # Dark wash so white text stays readable on any photo - a bit
+            # darker on the left, where the name and bio sit.
+            wash = QLinearGradient(0, 0, self.width(), 0)
+            wash.setColorAt(0.0, QColor(0, 0, 0, 150))
+            wash.setColorAt(1.0, QColor(0, 0, 0, 95))
+            painter.fillRect(self.rect(), wash)
+        else:
+            grad = QLinearGradient(0, 0, self.width(), self.height() * 0.6)
+            grad.setColorAt(0.0, self._colors[0])
+            grad.setColorAt(1.0, self._colors[1])
+            painter.fillRect(self.rect(), grad)
+
+        painter.setClipping(False)
+        painter.setPen(QPen(QColor(255, 255, 255, 18), 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+        painter.end()
+
+
+class MonthlyBarsWidget(QWidget):
+    # A tiny 12-bar chart: your plays of one artist per month, oldest on
+    # the left. Hover a bar to see the month and count.
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._values = [0] * 12
+        self._labels = [""] * 12
+        self._accent = QColor(255, 255, 255, 200)
+        self._hover = -1
+        self.setMouseTracking(True)
+        self.setFixedHeight(46)
+
+    def set_data(self, values: list, labels: list):
+        self._values = list(values) or [0] * 12
+        self._labels = list(labels) or [""] * len(self._values)
+        self.update()
+
+    def set_accent(self, color: QColor):
+        self._accent = QColor(color)
+        self.update()
+
+    def _bar_at(self, x: float) -> int:
+        n = len(self._values)
+        if n == 0 or self.width() <= 0:
+            return -1
+        i = int(x / (self.width() / n))
+        return i if 0 <= i < n else -1
+
+    def mouseMoveEvent(self, event):
+        i = self._bar_at(event.position().x())
+        if i != self._hover:
+            self._hover = i
+            if i >= 0:
+                count = self._values[i]
+                self.setToolTip(f"{self._labels[i]}: {count} play{'s' if count != 1 else ''}")
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = -1
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        n = len(self._values)
+        if n == 0:
+            return
+        top_value = max(self._values) or 1
+        slot = self.width() / n
+        bar_w = max(3.0, slot * 0.62)
+        chart_h = self.height() - 2
+        for i, v in enumerate(self._values):
+            h = max(2.0, chart_h * (v / top_value)) if v else 2.0
+            x = i * slot + (slot - bar_w) / 2
+            color = QColor(self._accent)
+            if not v:
+                color = QColor(255, 255, 255, 28)
+            elif i != self._hover:
+                color.setAlpha(170 if i == n - 1 else 120)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawRoundedRect(QRectF(x, self.height() - h, bar_w, h), 1.5, 1.5)
+        painter.end()
+
+
+class LetterJumpBar(QWidget):
+    # A thin column of letters down the side of the Artists grid -
+    # clicking one jumps to the first artist starting with it. Letters
+    # with nobody behind them are dimmed and do nothing.
+    letterClicked = pyqtSignal(str)
+    LETTERS = "#ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._available = set()
+        self._hover = -1
+        self.setMouseTracking(True)
+        self.setFixedWidth(22)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_available(self, letters: set):
+        self._available = set(letters)
+        self.update()
+
+    def _row_height(self) -> float:
+        return self.height() / len(self.LETTERS)
+
+    def _index_at(self, y: float) -> int:
+        i = int(y / max(1.0, self._row_height()))
+        return i if 0 <= i < len(self.LETTERS) else -1
+
+    def mouseMoveEvent(self, event):
+        i = self._index_at(event.position().y())
+        if i != self._hover:
+            self._hover = i
+            self.update()
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self._emit(i)  # drag down the bar to scrub through letters
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._emit(self._index_at(event.position().y()))
+        super().mousePressEvent(event)
+
+    def _emit(self, i: int):
+        if i >= 0 and self.LETTERS[i] in self._available:
+            self.letterClicked.emit(self.LETTERS[i])
+
+    def leaveEvent(self, event):
+        self._hover = -1
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        font = QFont(UI_FONT_FAMILIES)
+        row_h = self._row_height()
+        font.setPixelSize(max(8, min(12, int(row_h * 0.7))))
+        font.setWeight(QFont.Weight.Bold)
+        painter.setFont(font)
+        for i, letter in enumerate(self.LETTERS):
+            rect = QRectF(0, i * row_h, self.width(), row_h)
+            if letter not in self._available:
+                painter.setPen(QColor(255, 255, 255, 45))
+            elif i == self._hover:
+                painter.setPen(QColor(255, 255, 255, 255))
+                painter.setBrush(QColor(255, 255, 255, 30))
+                painter.save()
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(rect.adjusted(2, 0, -2, 0), 4, 4)
+                painter.restore()
+                painter.setPen(QColor(255, 255, 255, 255))
+            else:
+                painter.setPen(QColor(255, 255, 255, 150))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, letter)
+        painter.end()
